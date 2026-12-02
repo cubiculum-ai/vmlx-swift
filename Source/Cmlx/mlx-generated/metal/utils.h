@@ -474,9 +474,43 @@ struct ConditionalType<true, T, U> {
 // Type casting utils
 ///////////////////////////////////////////////////////////////////////////////
 
+template <typename T>
+constexpr constant bool is_float_source_v = metal::is_same_v<T, float> ||
+    metal::is_same_v<T, half> || metal::is_same_v<T, bfloat16_t>;
+
+template <typename U>
+constexpr constant bool is_int_target_v =
+    metal::is_integral_v<U> && !metal::is_same_v<U, bool>;
+
+// Same as the CPU (cpu/simd/saturating_cast.h): NaN gives 0, out-of-range
+// values give the maximum or the minimum of U. 64-bit types need this.
+template <typename U>
+inline U saturating_float_to_int(float x) {
+  constexpr int digits = sizeof(U) * 8 - (metal::is_signed_v<U> ? 1 : 0);
+  constexpr float hi = static_cast<float>(1ul << (digits - 1)) * 2.0f;
+  constexpr float lo = metal::is_signed_v<U> ? -hi : 0.0f;
+  // A bit test finds NaN in all math modes.
+  if ((as_type<uint32_t>(x) & 0x7FFFFFFF) > 0x7F800000) {
+    return U(0);
+  }
+  if (x >= hi) {
+    return metal::numeric_limits<U>::max();
+  }
+  if (x <= lo) {
+    return metal::numeric_limits<U>::min();
+  }
+  return static_cast<U>(x);
+}
+
 template <typename U, typename T>
 inline U cast_to(T val) {
-  return static_cast<U>(val);
+  if constexpr (is_int_target_v<U> && is_float_source_v<T>) {
+    return saturating_float_to_int<U>(static_cast<float>(val));
+  } else if constexpr (is_int_target_v<U> && metal::is_same_v<T, complex64_t>) {
+    return saturating_float_to_int<U>(val.real);
+  } else {
+    return static_cast<U>(val);
+  }
 }
 
 template <>
