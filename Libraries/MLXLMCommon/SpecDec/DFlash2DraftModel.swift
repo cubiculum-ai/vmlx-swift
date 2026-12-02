@@ -53,6 +53,7 @@ public struct DFlash2InnerConfig: Codable, Sendable {
     public let inputEmbeddingScale: Float
     public let outputMultiplier: Float
     public let finalLogitSoftcapping: Float?
+    public let selectorSoftcapMode: String
 
     enum CodingKeys: String, CodingKey {
         case blockSize = "block_size"
@@ -65,6 +66,7 @@ public struct DFlash2InnerConfig: Codable, Sendable {
         case inputEmbeddingScale = "input_embedding_scale"
         case outputMultiplier = "output_multiplier"
         case finalLogitSoftcapping = "final_logit_softcapping"
+        case selectorSoftcapMode = "selector_softcap_mode"
     }
 
     public init(from decoder: Decoder) throws {
@@ -81,6 +83,8 @@ public struct DFlash2InnerConfig: Codable, Sendable {
         self.outputMultiplier = try c.decodeIfPresent(Float.self, forKey: .outputMultiplier) ?? 1.0
         self.finalLogitSoftcapping = try c.decodeIfPresent(
             Float.self, forKey: .finalLogitSoftcapping)
+        self.selectorSoftcapMode =
+            try c.decodeIfPresent(String.self, forKey: .selectorSoftcapMode) ?? "before_correction"
     }
 }
 
@@ -249,6 +253,7 @@ extension DFlash2InnerConfig {
             "selector_top_k": selectorTopK,
             "input_embedding_scale": inputEmbeddingScale,
             "output_multiplier": outputMultiplier,
+            "selector_softcap_mode": selectorSoftcapMode,
         ]
         if let finalLogitSoftcapping {
             dict["final_logit_softcapping"] = finalLogitSoftcapping
@@ -338,6 +343,11 @@ final class GroupedDynamicCausalConv: Module {
         // precondition took the whole host down (observed live
         // 2026-08-20).
         guard hidden.ndim == 3, dynamic.ndim >= 3 else { return hidden }
+        if let fused = DFlash2Kernels.groupedDynamicConvolveK2(
+            hidden: hidden, dynamic: dynamic, base: base, groupSize: groupSize)
+        {
+            return fused
+        }
         let batch = hidden.dim(0)
         let length = hidden.dim(1)
         let hiddenSize = hidden.dim(2)
@@ -665,6 +675,7 @@ public struct DFlash2Proposal {
 /// single LM-head projection that produced the logits.
 final class DFlash2CandidateSelector: Module {
     let topK: Int
+    let postSoftcap: Float?
 
     @ModuleInfo(key: "predecessor_codebook") var predecessorCodebook: Embedding
     @ModuleInfo(key: "successor_codebook") var successorCodebook: Embedding
@@ -672,6 +683,9 @@ final class DFlash2CandidateSelector: Module {
 
     init(_ config: DFlash2Configuration) {
         self.topK = config.dflash.selectorTopK
+        self.postSoftcap =
+            (config.dflash.selectorSoftcapMode == "after_correction")
+            ? config.dflash.finalLogitSoftcapping : nil
         self._predecessorCodebook.wrappedValue = Embedding(
             embeddingCount: config.vocabSize, dimensions: config.dflash.selectorRank)
         self._successorCodebook.wrappedValue = Embedding(
@@ -693,11 +707,38 @@ final class DFlash2CandidateSelector: Module {
     ) -> DFlash2Proposal {
         let vocab = logits.dim(-1)
         let length = hidden.dim(1)
-        // argPartition places the K largest in the trailing K slots.
-        let candidates = argPartition(logits, kth: vocab - topK, axis: -1)[
-            .ellipsis, (vocab - topK)...]
-        let unary = takeAlong(logits, candidates, axis: -1)
+        let candidates: MLXArray
+        let unary: MLXArray
+        if let fastTopK = DFlash2Kernels.topK(logits: logits, topK: topK) {
+            unary = fastTopK.unary
+            candidates = fastTopK.candidates
+        } else {
+            // argPartition places the K largest in the trailing K slots.
+            candidates = argPartition(logits, kth: vocab - topK, axis: -1)[
+                .ellipsis, (vocab - topK)...]
+            unary = takeAlong(logits, candidates, axis: -1)
+        }
         let projected = hiddenProjection(hidden)
+        let denseCodebooks =
+            type(of: predecessorCodebook) == Embedding.self
+            && type(of: successorCodebook) == Embedding.self
+        let capValue = postSoftcap ?? 0
+
+        if temperature <= 0, denseCodebooks,
+            let fastPath = DFlash2Kernels.markovSelectGreedy(
+                unary: unary,
+                candidates: candidates,
+                hiddenProj: projected,
+                predWeight: predecessorCodebook.weight,
+                succWeight: successorCodebook.weight,
+                anchorIds: anchorIds,
+                cap: capValue)
+        {
+            return DFlash2Proposal(
+                tokens: fastPath,
+                candidates: candidates,
+                probabilities: nil)
+        }
 
         var predecessor = anchorIds
         var path: [MLXArray] = []
@@ -705,11 +746,28 @@ final class DFlash2CandidateSelector: Module {
         path.reserveCapacity(length)
 
         for position in 0 ..< length {
-            let prev = predecessorCodebook(predecessor).expandedDimensions(axis: 1)
-            let h = projected[0..., position, 0...].expandedDimensions(axis: 1)
-            let succ = successorCodebook(candidates[0..., position, 0...])
-            let edges = (prev * h * succ).sum(axis: -1)
-            let scores = unary[0..., position, 0...] + edges
+            var scores: MLXArray
+            if denseCodebooks,
+                let fastScores = DFlash2Kernels.markovStepScores(
+                    unaryRow: unary[0..., position, 0...],
+                    candRow: candidates[0..., position, 0...],
+                    hRow: projected[0..., position, 0...],
+                    predWeight: predecessorCodebook.weight,
+                    succWeight: successorCodebook.weight,
+                    predId: predecessor,
+                    cap: capValue)
+            {
+                scores = fastScores
+            } else {
+                let prev = predecessorCodebook(predecessor).expandedDimensions(axis: 1)
+                let h = projected[0..., position, 0...].expandedDimensions(axis: 1)
+                let succ = successorCodebook(candidates[0..., position, 0...])
+                let edges = (prev * h * succ).sum(axis: -1)
+                scores = unary[0..., position, 0...] + edges
+                if let cap = postSoftcap, cap > 0 {
+                    scores = tanh(scores / cap) * cap
+                }
+            }
 
             let selected: MLXArray
             if temperature > 0 {
@@ -742,9 +800,16 @@ extension DFlash2CandidateSelector {
     func lattice(hidden: MLXArray, logits: MLXArray, anchorIds: MLXArray) -> DFlash2LatticeArrays {
         let vocab = logits.dim(-1)
         let length = hidden.dim(1)
-        let candidates = argPartition(logits, kth: vocab - topK, axis: -1)[
-            .ellipsis, (vocab - topK)...]  // [1, L, K]
-        let unary = takeAlong(logits, candidates, axis: -1).asType(.float32)
+        let candidates: MLXArray
+        let unary: MLXArray
+        if let fastTopK = DFlash2Kernels.topK(logits: logits, topK: topK) {
+            unary = fastTopK.unary
+            candidates = fastTopK.candidates
+        } else {
+            candidates = argPartition(logits, kth: vocab - topK, axis: -1)[
+                .ellipsis, (vocab - topK)...]  // [1, L, K]
+            unary = takeAlong(logits, candidates, axis: -1).asType(.float32)
+        }
         let projected = hiddenProjection(hidden).asType(.float32)  // [1, L, R]
         let successor = successorCodebook(candidates).asType(.float32)  // [1, L, K, R]
         let anchor = predecessorCodebook(anchorIds).asType(.float32)  // [1, R]
@@ -898,13 +963,13 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
 
     /// Project drafter hidden states through the target's LM head.
     public func computeLogits(
-        _ hidden: MLXArray, embedder: any TokenEmbedderModel
+        _ hidden: MLXArray, embedder: any TokenEmbedderModel, applySoftcap: Bool = true
     ) -> MLXArray {
         var logits = embedder.projectToLogits(hidden)
         if config.dflash.outputMultiplier != 1.0 {
             logits = logits * config.dflash.outputMultiplier
         }
-        if let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
+        if applySoftcap, let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
             logits = tanh(logits / cap) * cap
         }
         return logits
@@ -991,7 +1056,9 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
             inputs: inputs, targetHidden: targetHidden, cache: cache,
             embedder: embedder, logitsStart: 1)
         guard hidden.ndim == 3 else { return nil }
-        let logits = computeLogits(hidden, embedder: embedder)
+        let logits = computeLogits(
+            hidden, embedder: embedder,
+            applySoftcap: config.dflash.selectorSoftcapMode != "after_correction")
         return candidateSelector.lattice(
             hidden: hidden, logits: logits, anchorIds: inputs[0..., 0])
     }
@@ -1020,7 +1087,9 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
             return DFlash2Proposal(
                 tokens: hidden, candidates: hidden, probabilities: nil)
         }
-        let logits = computeLogits(hidden, embedder: embedder)
+        let logits = computeLogits(
+            hidden, embedder: embedder,
+            applySoftcap: config.dflash.selectorSoftcapMode != "after_correction")
         guard let candidateSelector else {
             return DFlash2Proposal(tokens: hidden, candidates: hidden, probabilities: nil)
         }

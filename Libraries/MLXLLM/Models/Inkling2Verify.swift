@@ -155,11 +155,10 @@ enum Inkling2VerifyKernels {
             """,
         header: header)
 
-    // Packing pays for itself on the measured M5 Max GPU. Other devices use the same stock
-    // attention in separate per-row calls.
+    // Direct/packed verify attention pays for itself on Apple M5 family GPUs (M5 Pro/Max/Ultra: g17*).
     static let supportsPackedSlidingAttention: Bool = {
         #if canImport(Metal)
-            GPU.deviceInfo().architecture == "applegpu_g17s"
+            GPU.deviceInfo().architecture.hasPrefix("applegpu_g17")
         #else
             false
         #endif
@@ -366,13 +365,19 @@ extension Inkling2DecoderLayer {
             }
             // Affine projections: qa = [q | r | gate | sink] (the plain sink appended, as the mask reads it at
             // 2nQ + nR), ka / va from the quantized k / v rows (+ the plain dynamic-tap rows after them).
-            qa = MLX.concatenated([project(rowsQ, qp.qrg), denseProject(rowsQ, qp.sink)], axis: -1)
             if rowsK == nil {
-                let kv = project(rowsQ, qp.kv)  // [T, 2C]
-                ka = kv
-                va = kv
-                imeta = [0, Int32(nQ), 0, 0, Int32(C), 0, Int32(qa.dim(1)), Int32(2 * C), Int32(2 * C)]
+                // Sliding layers: fuse [q | r | gate | k | v] into ONE multi-row GEMV dispatch!
+                let allOut = project(rowsQ, qp.all)
+                let nQRG = 2 * nQ + nR
+                qa = MLX.concatenated([allOut[0..., ..<nQRG], denseProject(rowsQ, qp.sink)], axis: -1)
+                ka = allOut
+                va = allOut
+                imeta = [
+                    0, Int32(nQ), Int32(nQRG), 0, Int32(nQRG + C), 0,
+                    Int32(qa.dim(1)), Int32(allOut.dim(1)), Int32(allOut.dim(1)),
+                ]
             } else {
+                qa = MLX.concatenated([project(rowsQ, qp.qrg), denseProject(rowsQ, qp.sink)], axis: -1)
                 var kk = project(rowsK!, qp.k)
                 var vv = project(rowsV!, qp.v)
                 if !a.isSliding, let kt = qp.kTaps, let vt = qp.vTaps {
@@ -448,91 +453,133 @@ extension Inkling2DecoderLayer {
             }
         }
         let sinkOff = 2 * nQ + nR
-        let mask = Inkling2VerifyKernels.maskT(
-            [
-                outs[1].reshaped([T, nq, dRel]), a.relLogits.proj, qa,
-                MLXArray([
-                    Int32(S), Int32(seen), Int32(kStart), Int32(sinkOff), Int32(qa.dim(1)),
-                    Int32(a.window ?? 0),
-                ]),
-            ],
-            template: [("NATIVE_SINKS", matchDecode)],
-            grid: (S, T, nq), threadGroup: (min(256, S), 1, 1),
-            outputShapes: [[nq, T, S]], outputDTypes: [dtype])[0]
         let merged: MLXArray
-        let directKeySpan = (a.window == nil && S >= 1023 + T)
-            || (a.window == 1024 && S == 1023 + T)
-        var directAttention: MLXArray?
-        if matchDecode, Inkling2VerifyKernels.supportsPackedSlidingAttention,
-            directKeySpan, T <= 8, dtype == .bfloat16, nq == 24, nkv == 8, hd == 128
-        {
-            let query = outs[0]
-            let sinks = qa[0..., sinkOff ..< (sinkOff + nq)]
-            let stream = StreamOrDevice.default
-            var result = mlx_array_new()
-            // The C API borrows array handles. Keep the Swift owners alive
-            // until C++ has retained the arrays in the lazy primitive.
-            let accepted = withExtendedLifetime((query, keys, values, mask, sinks, stream)) {
-                vmlx_inkling_verify_attention(
-                    &result, query.ctx, keys.ctx, values.ctx, mask.ctx, sinks.ctx,
-                    a.scale, a.window != nil, stream.ctx)
-            }
-            if accepted {
-                directAttention = MLXArray(result)
-            } else {
-                _ = mlx_array_free(result)
-            }
-        }
-        if let directAttention {
-            merged = directAttention
-        } else if matchDecode, Inkling2VerifyKernels.supportsPackedSlidingAttention,
-            let window = a.window, window == 1024, S == window - 1 + T, T <= 8,
-            dtype == .bfloat16, nq == 24, nkv == 8, hd == 128
-        {
-            merged = Inkling2VerifyKernels.packedSlidingAttention(
-                q: outs[0], keys: keys, values: values, bias: mask,
+        if dtype == .bfloat16, hd == 128, dRel == 16,
+            let fastAttn = Inkling2Kernels.verifyAttention(
+                q: outs[0].reshaped([1, T, nq, hd]).transposed(0, 2, 1, 3),
+                k: keys, v: values,
+                r: outs[1].reshaped([1, T, nq, dRel]),
+                projT: a.relLogits.transposedBF16(),
                 sinks: qa[0..., sinkOff ..< (sinkOff + nq)],
-                window: window, scale: a.scale)
-        } else if matchDecode {
-            merged = MLX.concatenated(
-                (0 ..< T).map { row in
-                    let end = seen + row + 1 - kStart
-                    let start = max(0, end - (a.window ?? end))
-                    let bias = mask[0..., row, start ..< end].reshaped([1, nq, 1, end - start])
-                    return MLXFast.scaledDotProductAttention(
-                        queries: outs[0][row].reshaped([1, nq, 1, hd]),
-                        keys: keys[0..., 0..., start ..< end, 0...],
-                        values: values[0..., 0..., start ..< end, 0...],
-                        scale: a.scale, mask: .array(bias),
-                        sinks: qa[row, sinkOff ..< (sinkOff + nq)]
-                    ).reshaped([1, nQ])
-                }, axis: 0)
+                window: a.window ?? 0, relExtent: a.relExtent, scale: a.scale)
+        {
+            merged = fastAttn.transposed(0, 2, 1, 3).reshaped([T, nQ])
+        } else if !a.isSliding, S > 2048, dtype == .bfloat16, hd == 128, dRel == 16,
+            ProcessInfo.processInfo.environment["VMLX_INKLING2_SPLITK_ATTN"] != "0",
+            let splitOut = Inkling2Kernels.decodeSplitKAttention(
+                q: outs[0].reshaped([1, T, nq, hd]).transposed(0, 2, 1, 3),
+                k: keys, v: values,
+                r: outs[1].reshaped([1, T, nq, dRel]),
+                projT: a.relLogits.transposedBF16(),
+                sinks: qa[0..., sinkOff ..< (sinkOff + nq)].reshaped([1, T, nq]),
+                seen: seen, kStart: kStart, relExtent: a.relExtent, scale: a.scale)
+        {
+            merged = splitOut.transposed(0, 2, 1, 3).reshaped([T, nQ])
         } else {
-            let attn = MLXFast.scaledDotProductAttention(
-                queries: outs[0].reshaped([1, T, nq, hd]).transposed(0, 2, 1, 3),
-                keys: keys, values: values, scale: a.scale,
-                mask: .array(mask.reshaped([1, nq, T, S])),
-                sinks: w.zeroSinks(nq: nq, dtype: dtype))
-            merged = attn.transposed(0, 2, 1, 3).reshaped([T, nQ])
+            let mask = Inkling2VerifyKernels.maskT(
+                [
+                    outs[1].reshaped([T, nq, dRel]), a.relLogits.proj, qa,
+                    MLXArray([
+                        Int32(S), Int32(seen), Int32(kStart), Int32(sinkOff), Int32(qa.dim(1)),
+                        Int32(a.window ?? 0),
+                    ]),
+                ],
+                template: [("NATIVE_SINKS", matchDecode)],
+                grid: (S, T, nq), threadGroup: (min(256, S), 1, 1),
+                outputShapes: [[nq, T, S]], outputDTypes: [dtype])[0]
+            let directKeySpan = (a.window == nil && S >= 1023 + T)
+                || (a.window == 1024 && S == 1023 + T)
+            var directAttention: MLXArray?
+            if matchDecode, Inkling2VerifyKernels.supportsPackedSlidingAttention,
+                directKeySpan, T <= 8, dtype == .bfloat16, nq == 24, nkv == 8, hd == 128
+            {
+                let query = outs[0]
+                let sinks = qa[0..., sinkOff ..< (sinkOff + nq)]
+                let stream = StreamOrDevice.default
+                var result = mlx_array_new()
+                // The C API borrows array handles. Keep the Swift owners alive
+                // until C++ has retained the arrays in the lazy primitive.
+                let accepted = withExtendedLifetime((query, keys, values, mask, sinks, stream)) {
+                    vmlx_inkling_verify_attention(
+                        &result, query.ctx, keys.ctx, values.ctx, mask.ctx, sinks.ctx,
+                        a.scale, a.window != nil, stream.ctx)
+                }
+                if accepted {
+                    directAttention = MLXArray(result)
+                } else {
+                    _ = mlx_array_free(result)
+                }
+            }
+            if let directAttention {
+                merged = directAttention
+            } else if matchDecode, Inkling2VerifyKernels.supportsPackedSlidingAttention,
+                let window = a.window, window == 1024, S == window - 1 + T, T <= 8,
+                dtype == .bfloat16, nq == 24, nkv == 8, hd == 128
+            {
+                merged = Inkling2VerifyKernels.packedSlidingAttention(
+                    q: outs[0], keys: keys, values: values, bias: mask,
+                    sinks: qa[0..., sinkOff ..< (sinkOff + nq)],
+                    window: window, scale: a.scale)
+            } else if matchDecode {
+                merged = MLX.concatenated(
+                    (0 ..< T).map { row in
+                        let end = seen + row + 1 - kStart
+                        let start = max(0, end - (a.window ?? end))
+                        let bias = mask[0..., row, start ..< end].reshaped([1, nq, 1, end - start])
+                        return MLXFast.scaledDotProductAttention(
+                            queries: outs[0][row].reshaped([1, nq, 1, hd]),
+                            keys: keys[0..., 0..., start ..< end, 0...],
+                            values: values[0..., 0..., start ..< end, 0...],
+                            scale: a.scale, mask: .array(bias),
+                            sinks: qa[row, sinkOff ..< (sinkOff + nq)]
+                        ).reshaped([1, nQ])
+                    }, axis: 0)
+            } else {
+                let attn = MLXFast.scaledDotProductAttention(
+                    queries: outs[0].reshaped([1, T, nq, hd]).transposed(0, 2, 1, 3),
+                    keys: keys, values: values, scale: a.scale,
+                    mask: .array(mask.reshaped([1, nq, T, S])),
+                    sinks: w.zeroSinks(nq: nq, dtype: dtype))
+                merged = attn.transposed(0, 2, 1, 3).reshaped([T, nQ])
+            }
         }
         let gated = Inkling2DecodeKernels.sigmoidGate(
             [merged, qa[0..., (nQ + nR) ..< (2 * nQ + nR)], MLXArray([Int32(0)])],
             grid: (T * nQ, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[T, nQ]],
             outputDTypes: [dtype])[0]
         let o: MLXArray
-        if !matchDecode {
+        if let linear = a.oProj as? QuantizedLinear,
+            type(of: linear) == QuantizedLinear.self, linear.bias == nil,
+            linear.mode == .affine, linear.bits == 8, linear.groupSize == 64,
+            let biases = linear.biases,
+            let fast = Inkling2Kernels.affine8G64MultiGemv(
+                gated, weight: linear.weight, scales: linear.scales, biases: biases, outDType: dtype)
+        {
+            o = fast
+        } else if !matchDecode {
             o = a.oProj(gated)
         } else if let linear = a.oProj as? QuantizedLinear,
             type(of: linear) == QuantizedLinear.self, linear.bias == nil,
             linear.scales.dtype == gated.dtype
         {
-            o = MLX.quantizedMM(
-                gated.expandedDimensions(axis: 1), linear.weight.expandedDimensions(axis: 0),
-                scales: linear.scales.expandedDimensions(axis: 0),
-                biases: linear.biases?.expandedDimensions(axis: 0),
-                transpose: true,
-                groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode
-            ).squeezed(axis: 1)
+            let fallback: (MLXArray) -> MLXArray = { input in
+                MLX.quantizedMM(
+                    input.expandedDimensions(axis: 1), linear.weight.expandedDimensions(axis: 0),
+                    scales: linear.scales.expandedDimensions(axis: 0),
+                    biases: linear.biases?.expandedDimensions(axis: 0),
+                    transpose: true,
+                    groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode
+                ).squeezed(axis: 1)
+            }
+            if linear.mode == .affine, let biases = linear.biases,
+                let fast = RowExactAffineQMV.project(
+                    gated, weight: linear.weight, scales: linear.scales, biases: biases,
+                    groupSize: linear.groupSize, bits: linear.bits, reference: fallback)
+            {
+                o = fast
+            } else {
+                o = fallback(gated)
+            }
         } else {
             o = MLX.concatenated((0 ..< T).map { a.oProj(gated[$0 ..< ($0 + 1)]) }, axis: 0)
         }
@@ -576,23 +623,34 @@ extension Inkling2DecoderLayer {
 
         // 5. MoE
         let router = mlp.gate
-        let logits = denseProject(xm32, w.routerT!)
-        let sel = Inkling2Kernels.routerSelect(
-            [logits, router.bias, router.meta, router.scaleArray], grid: (T * 128, 1, 1),
-            threadGroup: (128, 1, 1), outputShapes: [[T, router.topK], [T, router.topK]],
-            outputDTypes: [.uint32, f32])
-        let inds = sel[0]
+        let inds: MLXArray
+        let routeWeights: MLXArray
+        if let rw = w.routerW,
+            let fastRoute = Inkling2Kernels.routerTopK(
+                xm32, gateWeight: rw, bias: router.bias, topK: router.topK, routeScale: router.routeScale)
+        {
+            inds = fastRoute.indices
+            routeWeights = fastRoute.weights
+        } else {
+            let logits = denseProject(xm32, w.routerT!)
+            let sel = Inkling2Kernels.routerSelect(
+                [logits, router.bias, router.meta, router.scaleArray], grid: (T * 128, 1, 1),
+                threadGroup: (128, 1, 1), outputShapes: [[T, router.topK], [T, router.topK]],
+                outputDTypes: [.uint32, f32])
+            inds = sel[0]
+            routeWeights = sel[1]
+        }
         let k = router.topK
         if let jx = mlp.janghExperts {
             // JANGH: the router-weighted sum per row (decode kernels, F32), combined by the final kernel as one slot.
             let perPick = w.jangh.map {
                 Inkling2DecodeKernels.janghExperts(x32: xm32, inds: inds, banks: $0, topK: k).down  // [T * k, H]
             }
-            let sum = perPick ?? jx.decodeWeightedSum(xm32, indices: inds, scores: sel[1])  // [T, H]
+            let sum = perPick ?? jx.decodeWeightedSum(xm32, indices: inds, scores: routeWeights)  // [T, H]
             let fin = Inkling2VerifyKernels.finalT(
                 [
                     sum, perPick != nil ? inds : MLXArray.zeros([T, 1], dtype: .uint32), w.ones!,
-                    perPick != nil ? sel[1] : MLXArray.ones([T, 1], dtype: f32),
+                    perPick != nil ? routeWeights : MLXArray.ones([T, 1], dtype: f32),
                     packed, postMLPConv.weight, res2, outs[4], newAttn.reshaped([3, H]),
                     MLXArray([Int32(2 * C), Int32(H)]),
                 ],
@@ -616,7 +674,7 @@ extension Inkling2DecoderLayer {
             // combined by the final kernel as one slot.
             let fin = Inkling2VerifyKernels.finalT(
                 [
-                    mx(xm32, inds, sel[1]), MLXArray.zeros([T, 1], dtype: .uint32), w.ones!,
+                    mx(xm32, inds, routeWeights), MLXArray.zeros([T, 1], dtype: .uint32), w.ones!,
                     MLXArray.ones([T, 1], dtype: f32),
                     packed, postMLPConv.weight, res2, outs[4], newAttn.reshaped([3, H]),
                     MLXArray([Int32(2 * C), Int32(H)]),
@@ -657,7 +715,7 @@ extension Inkling2DecoderLayer {
         let fin = Inkling2VerifyKernels.finalT(
             [
                 down.reshaped([T * k, H]), inds, sw.down.isNVFP4 ? sw.down.expertScale : w.ones!,
-                sel[1],
+                routeWeights,
                 packed, postMLPConv.weight, res2, outs[4], newAttn.reshaped([3, H]),
                 MLXArray([Int32(2 * C), Int32(H)]),
             ],

@@ -67,6 +67,11 @@ final class Ernie55HCAAttention: Module {
     @ParameterInfo(key: "o_group_weight") var groupedOutput: MLXArray
     @ParameterInfo(key: "o_group_scales") var groupedOutputScales: MLXArray
     @ParameterInfo(key: "attn_sink") var sinks: MLXArray
+    private var _attnSinkBF16: MLXArray?
+    private var _qaKVWeight: MLXArray?
+    private var _qaKVScales: MLXArray?
+    private var _qbOGWeight: MLXArray?
+    private var _qbOGScales: MLXArray?
 
     init(
         shape: Ernie55AttentionShape, window: Int, ratio: Int, outputGroups: Int,
@@ -98,6 +103,36 @@ final class Ernie55HCAAttention: Module {
 
     func prepare() {
         virtualHeads.prepare()
+        let sinkBF16 = contiguous(sinks.asType(.bfloat16))
+        eval(sinkBF16)
+        _attnSinkBF16 = sinkBF16
+        guard ProcessInfo.processInfo.environment["VMLX_ERNIE_FUSE_PROJ"] != "0" else { return }
+        if _qaKVWeight == nil,
+            let qa = queryDown as? QuantizedLinear, qa.mode == .mxfp8, qa.bias == nil,
+            let kv = keyValue as? QuantizedLinear, kv.mode == .mxfp8, kv.bias == nil,
+            qa.weight.dim(1) == kv.weight.dim(1)
+        {
+            let w = contiguous(concatenated([qa.weight, kv.weight], axis: 0))
+            let s = contiguous(concatenated([qa.scales, kv.scales], axis: 0))
+            eval(w, s)
+            _qaKVWeight = w
+            _qaKVScales = s
+            Ernie55Kernels.releaseMXFP8(qa)
+            Ernie55Kernels.releaseMXFP8(kv)
+        }
+        if _qbOGWeight == nil,
+            let qb = queryUp as? QuantizedLinear, qb.mode == .mxfp8, qb.bias == nil,
+            let og = gate as? QuantizedLinear, og.mode == .mxfp8, og.bias == nil,
+            qb.weight.dim(1) == og.weight.dim(1)
+        {
+            let w = contiguous(concatenated([qb.weight, og.weight], axis: 0))
+            let s = contiguous(concatenated([qb.scales, og.scales], axis: 0))
+            eval(w, s)
+            _qbOGWeight = w
+            _qbOGScales = s
+            Ernie55Kernels.releaseMXFP8(qb)
+            Ernie55Kernels.releaseMXFP8(og)
+        }
     }
 
     func callAsFunction(
@@ -106,17 +141,40 @@ final class Ernie55HCAAttention: Module {
         let (batch, length) = (x.dim(0), x.dim(1))
         let offset = cache?.offset ?? 0
         let phase = rope.cosSin(offset: offset, length: length)
-        let queryRank = queryNorm(DeepseekV41FP8Rows.apply(queryDown, x))
-        let unrotated = DeepseekV41FP8Rows.apply(queryUp, queryRank)
-            .reshaped(batch, length, shape.heads, shape.headWidth)
-        let (q, currentKV) = prepareAttentionRows(
-            unrotated, rawKV: DeepseekV41FP8Rows.apply(keyValue, x), phase: phase)
+        let rawQDown: MLXArray
+        let rawKV: MLXArray
+        if let w = _qaKVWeight, let s = _qaKVScales {
+            let combined = Ernie55Kernels.mxfp8Rows(x, weight: w, scales: s)
+                ?? quantizedMM(x, w, scales: s, biases: nil, transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+            rawQDown = combined[.ellipsis, ..<shape.queryRank]
+            rawKV = combined[.ellipsis, shape.queryRank...]
+        } else {
+            rawQDown = Ernie55Kernels.mxfp8Linear(queryDown, x)
+            rawKV = Ernie55Kernels.mxfp8Linear(keyValue, x)
+        }
+        let queryRank = queryNorm(rawQDown)
+        let rawQUp: MLXArray
+        let rawGate: MLXArray?
+        if let w = _qbOGWeight, let s = _qbOGScales {
+            let combined = Ernie55Kernels.mxfp8Rows(queryRank, weight: w, scales: s)
+                ?? quantizedMM(queryRank, w, scales: s, biases: nil, transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+            let qWidth = shape.heads * shape.headWidth
+            rawQUp = combined[.ellipsis, ..<qWidth]
+            rawGate = combined[.ellipsis, qWidth...]
+        } else {
+            rawQUp = Ernie55Kernels.mxfp8Linear(queryUp, queryRank)
+            rawGate = nil
+        }
+        let unrotated = rawQUp.reshaped(batch, length, shape.heads, shape.headWidth)
+        let (q, currentKV) = prepareAttentionRows(unrotated, rawKV: rawKV, phase: phase)
         if let capture {
             capture.record(layer: layerIndex, .hca(offset: offset, kv: currentKV, x: x))
         }
+        let typedSinks = (q.dtype == .bfloat16 ? _attnSinkBF16 : nil) ?? sinks.asType(q.dtype)
         let attended: MLXArray
         if length == 1 {
             // Single-token decode: every local window row and every completed pooled row is visible.
+            // MLX's native sdpa_vector_2pass (32-way barrier-free split-K) is fastest for T=1 mask=nil.
             var kv = cache?.updateSharedKV(currentKV) ?? currentKV
             let pooled = compressor(x, rope: rope, cache: cache, start: offset)
             if pooled.dim(1) > 0 {
@@ -124,66 +182,82 @@ final class Ernie55HCAAttention: Module {
             }
             attended = MLXFast.scaledDotProductAttention(
                 queries: q, keys: kv, values: kv, scale: 1 / sqrt(Float(shape.headWidth)),
-                mask: nil, sinks: sinks.asType(q.dtype))
-        } else if length > 256 {
-            // Prefill sub-blocking: MLX's head_dim=512 SDPA materializes the full QxK score matrix.
-            // Slicing queries into 256-token blocks restricts each block to only its active 128-token
-            // sliding window + completed pooled keys (~5x less attention work and peak memory).
+                mask: nil, sinks: typedSinks)
+        } else if length > 16 {
+            // Long-context & prefill HCA: fused hardware-MMA attention streams local window + visible
+            // pooled KV through L2 with zero score-matrix materialization and zero KV concat copies.
             let localKV = cache?.updateSharedKV(currentKV) ?? currentKV
             let pooled = compressor(x, rope: rope, cache: cache, start: offset)
             let priorLocal = localKV.dim(2) - length
-            let subSize = 256
             let scale: Float = 1 / sqrt(Float(shape.headWidth))
-            let typedSinks = sinks.asType(q.dtype)
-            var chunks: [MLXArray] = []
-            chunks.reserveCapacity((length + subSize - 1) / subSize)
-            var subStart = 0
-            while subStart < length {
-                let subEnd = min(length, subStart + subSize)
-                let subLen = subEnd - subStart
-                let qSub = q[0..., 0..., subStart ..< subEnd, 0...]
-                let kLo = max(0, priorLocal + subStart - (window - 1))
-                let kHi = priorLocal + subEnd
-                var kvSub = localKV[0..., 0..., kLo ..< kHi, 0...]
-                let qPos = MLXArray(Int32(offset + subStart) ..< Int32(offset + subEnd)).reshaped(subLen, 1)
-                let kPos = MLXArray(Int32(offset - priorLocal + kLo) ..< Int32(offset - priorLocal + kHi))
-                    .reshaped(1, kHi - kLo)
-                var subMask = (kPos .<= qPos) & (kPos .> (qPos - Int32(window)))
-                if pooled.dim(1) > 0 {
-                    let maxPools = min(pooled.dim(1), (offset + subEnd) / ratio)
-                    if maxPools > 0 {
-                        let poolMask = Ernie55Math.hcaPoolMask(
-                            start: offset + subStart, length: subLen, columns: maxPools, ratio: ratio)
-                        subMask = concatenated([subMask, poolMask], axis: -1)
-                        kvSub = concatenated(
-                            [kvSub, pooled[0..., ..<maxPools, 0...].expandedDimensions(axis: 1)], axis: 2)
+            if ProcessInfo.processInfo.environment["VMLX_ERNIE_HCA_MMA"] != "0",
+                let fused = Ernie55Kernels.hcaPrefillAttention(
+                    q: q, localKV: localKV, pooled: pooled, sinks: typedSinks,
+                    offset: offset, priorLocal: priorLocal, window: window, ratio: ratio, scale: scale)
+            {
+                attended = fused
+            } else {
+                let subSize = pooled.dim(1) >= 2048 ? 128 : 192
+                var chunks: [MLXArray] = []
+                chunks.reserveCapacity((length + subSize - 1) / subSize)
+                var subStart = 0
+                while subStart < length {
+                    let subEnd = min(length, subStart + subSize)
+                    let subLen = subEnd - subStart
+                    let qSub = q[0..., 0..., subStart ..< subEnd, 0...]
+                    let kLo = max(0, priorLocal + subStart - (window - 1))
+                    let kHi = priorLocal + subEnd
+                    var kvSub = localKV[0..., 0..., kLo ..< kHi, 0...]
+                    let qPos = MLXArray(Int32(offset + subStart) ..< Int32(offset + subEnd)).reshaped(subLen, 1)
+                    let kPos = MLXArray(Int32(offset - priorLocal + kLo) ..< Int32(offset - priorLocal + kHi))
+                        .reshaped(1, kHi - kLo)
+                    var subMask = (kPos .<= qPos) & (kPos .> (qPos - Int32(window)))
+                    if pooled.dim(1) > 0 {
+                        let maxPools = min(pooled.dim(1), (offset + subEnd) / ratio)
+                        if maxPools > 0 {
+                            let poolMask = Ernie55Math.hcaPoolMask(
+                                start: offset + subStart, length: subLen, columns: maxPools, ratio: ratio)
+                            subMask = concatenated([subMask, poolMask], axis: -1)
+                            kvSub = concatenated(
+                                [kvSub, pooled[0..., ..<maxPools, 0...].expandedDimensions(axis: 1)], axis: 2)
+                        }
                     }
+                    chunks.append(MLXFast.scaledDotProductAttention(
+                        queries: qSub, keys: kvSub, values: kvSub, scale: scale,
+                        mask: subMask, sinks: typedSinks))
+                    subStart = subEnd
                 }
-                chunks.append(MLXFast.scaledDotProductAttention(
-                    queries: qSub, keys: kvSub, values: kvSub, scale: scale,
-                    mask: subMask, sinks: typedSinks))
-                subStart = subEnd
+                attended = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 2)
             }
-            attended = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 2)
         } else {
-            var mask: MLXArray?
-            let localMode = makeAttentionMask(n: length, cache: cache, windowSize: window, returnArray: true)
-            var kv = cache?.updateSharedKV(currentKV) ?? currentKV
-            if case .array(let local) = localMode {
-                mask = local[.ellipsis, (local.dim(-1) - kv.dim(2))...]
-            }
+            let localKV = cache?.updateSharedKV(currentKV) ?? currentKV
             let pooled = compressor(x, rope: rope, cache: cache, start: offset)
-            if pooled.dim(1) > 0 {
-                let prefixMask = Ernie55Math.hcaPoolMask(
-                    start: offset, length: length, columns: pooled.dim(1), ratio: ratio)
-                mask = concatenated([
-                    mask ?? MLXArray.ones([length, kv.dim(2)], dtype: .bool), prefixMask,
-                ], axis: -1)
-                kv = concatenated([kv, pooled.expandedDimensions(axis: 1)], axis: 2)
+            let scale: Float = 1 / sqrt(Float(shape.headWidth))
+            if (64 ... 1024).contains(pooled.dim(1)),
+                let splitFused = Ernie55Kernels.hcaDecodeVerifyAttention(
+                    q: q, localKV: localKV, pooled: pooled, sinks: typedSinks,
+                    offset: offset, priorLocal: localKV.dim(2) - length, window: window, ratio: ratio, scale: scale)
+            {
+                attended = splitFused
+            } else {
+                var mask: MLXArray?
+                let localMode = makeAttentionMask(n: length, cache: cache, windowSize: window, returnArray: true)
+                var kv = localKV
+                if case .array(let local) = localMode {
+                    mask = local[.ellipsis, (local.dim(-1) - kv.dim(2))...]
+                }
+                if pooled.dim(1) > 0 {
+                    let prefixMask = Ernie55Math.hcaPoolMask(
+                        start: offset, length: length, columns: pooled.dim(1), ratio: ratio)
+                    mask = concatenated([
+                        mask ?? MLXArray.ones([length, kv.dim(2)], dtype: .bool), prefixMask,
+                    ], axis: -1)
+                    kv = concatenated([kv, pooled.expandedDimensions(axis: 1)], axis: 2)
+                }
+                attended = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: kv, values: kv, scale: scale,
+                    mask: mask, sinks: typedSinks)
             }
-            attended = MLXFast.scaledDotProductAttention(
-                queries: q, keys: kv, values: kv, scale: 1 / sqrt(Float(shape.headWidth)),
-                mask: mask, sinks: sinks.asType(q.dtype))
         }
         let groups: MLXArray
         if batch == 1, let fusedGroups = Ernie55Kernels.invRoPEVHAGroup(
@@ -200,7 +274,8 @@ final class Ernie55HCAAttention: Module {
         let reducedGroups: MLXArray
         if groupedOutputScales.size > 0 {
             let g3 = groups.ndim == 3 ? groups : groups.squeezed(axis: 0)
-            let qOut = DeepseekV41FP8Rows.rows(g3, weight: groupedOutput, scales: groupedOutputScales)
+            let qOut = Ernie55Kernels.mxfp8Rows(g3, weight: groupedOutput, scales: groupedOutputScales)
+                ?? DeepseekV41FP8Rows.rows(g3, weight: groupedOutput, scales: groupedOutputScales)
                 ?? quantizedMM(g3, groupedOutput, scales: groupedOutputScales, biases: nil,
                                transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
             reducedGroups = qOut.transposed(1, 0, 2).reshaped(batch, length, outputGroups * outputRank)
@@ -209,8 +284,9 @@ final class Ernie55HCAAttention: Module {
             reducedGroups = matmul(g4, groupedOutput.swappedAxes(-1, -2))
                 .transposed(0, 2, 1, 3).reshaped(batch, length, outputGroups * outputRank)
         }
-        let gated = reducedGroups * sigmoid(DeepseekV41FP8Rows.apply(gate, queryRank))
-        return DeepseekV41FP8Rows.apply(output, gated)
+        let gateInput = rawGate ?? Ernie55Kernels.mxfp8Linear(gate, queryRank)
+        let gated = reducedGroups * sigmoid(gateInput)
+        return Ernie55Kernels.mxfp8Linear(output, gated)
     }
 
     func commitCapturedPrefix(offset: Int, kv: MLXArray, x: MLXArray, keep: Int, cache: DeepseekV4Cache) {
@@ -280,28 +356,93 @@ final class Ernie55MLAIndexer: Module {
         }
         let columns = keys.dim(2)
         guard columns > topK + window else { return (mask, nil, currentKeys) }
-        let projectedQ = DeepseekV41FP8Rows.apply(query, queryRank)
+        let projectedQ = Ernie55Kernels.mxfp8Linear(query, queryRank)
             .reshaped(batch, length, heads, dimension).transposed(0, 2, 1, 3)
         let q = MLXFast.RoPE(
             projectedQ, dimensions: ropeWidth, traditional: false, base: theta, scale: 1, offset: offset)
-        let distances = MLXArray(Int32(0)..<Int32(columns)).expandedDimensions(axis: 0)
-            - MLXArray(Int32(columns - length)..<Int32(columns)).expandedDimensions(axis: 1)
-        let recent = (distances .<= 0) & (distances .> -window)
-        let older = distances .<= -window
         let headWeights = weights(x).asType(.float32) * (1 / sqrt(Float(heads * dimension)))
-        let dots = maximum(matmul(q, keys.swappedAxes(-1, -2)), 0).asType(.float32)
-        let scores = (dots * headWeights.transposed(0, 2, 1).expandedDimensions(axis: -1))
-            .sum(axis: 1, keepDims: true)
-        let valid = older & mask
-        let eligible = `where`(valid, scores, MLXArray(-Float.infinity))
-        let selected = argPartition(-eligible, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
-        let marked = putAlong(MLXArray.zeros(scores.shape, dtype: .bool), selected, values: MLXArray(true), axis: -1)
-        let sparse = ((marked & older) | recent) & mask
-        guard length == 1 else { return (sparse, nil, currentKeys) }
-        let recentIndices = broadcast(
-            MLXArray(Int32(columns - window)..<Int32(columns)).reshaped(1, 1, 1, window),
-            to: [batch, 1, 1, window])
-        return (sparse, concatenated([selected.asType(.int32), recentIndices], axis: -1), currentKeys)
+        if length == 1 {
+            let scores: MLXArray
+            if let fused = Ernie55Kernels.mlaIndexScores(q: q, k: keys, weights: headWeights) {
+                scores = fused
+            } else {
+                let dots = maximum(matmul(q, keys.swappedAxes(-1, -2)), 0).asType(.float32)
+                scores = (dots * headWeights.transposed(0, 2, 1).expandedDimensions(axis: -1))
+                    .sum(axis: 1, keepDims: true)
+            }
+            // Exact 3-pass O(S) radix Top-K + recent window: skips O(S log^2 S) argPartition and
+            // avoids allocating/scattering a [1, 1, 1, S] boolean mask (all topK+window indices are valid).
+            if ProcessInfo.processInfo.environment["VMLX_ERNIE_RADIX_TOPK"] != "0",
+                let fastIndices = Ernie55Kernels.mlaTopKSelect(
+                    scores: scores, startQPos: columns - 1, topK: topK, window: window)
+            {
+                return (mask, fastIndices, currentKeys)
+            }
+            let distances = MLXArray(Int32(0)..<Int32(columns)).expandedDimensions(axis: 0)
+                - MLXArray(Int32(columns - length)..<Int32(columns)).expandedDimensions(axis: 1)
+            let recent = (distances .<= 0) & (distances .> -window)
+            let older = distances .<= -window
+            let valid = older & mask
+            let eligible = `where`(valid, scores, MLXArray(-Float.infinity))
+            let selected = argPartition(-eligible, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+            let marked = putAlong(MLXArray.zeros(scores.shape, dtype: .bool), selected, values: MLXArray(true), axis: -1)
+            let sparse = ((marked & older) | recent) & mask
+            let recentIndices = broadcast(
+                MLXArray(Int32(columns - window)..<Int32(columns)).reshaped(1, 1, 1, window),
+                to: [batch, 1, 1, window])
+            return (sparse, concatenated([selected.asType(.int32), recentIndices], axis: -1), currentKeys)
+        }
+        // Long-context prefill & DSpark verify (columns > topK + window): sub-block query strips so score
+        // buffers stay bounded (<= ~64 MB even at 1M context), aligned to BT=16 MMA tiles.
+        let rawStrip = 16_000_000 / max(columns, 1)
+        let stripLen = rawStrip >= 16 ? min(length, (rawStrip / 16) * 16) : max(1, min(length, rawStrip))
+        let useRadixTopK = ProcessInfo.processInfo.environment["VMLX_ERNIE_RADIX_TOPK"] != "0"
+        let keyPositions = useRadixTopK ? nil : MLXArray(Int32(0)..<Int32(columns)).reshaped(1, 1, 1, columns)
+        let windowOffsets = useRadixTopK ? nil : MLXArray(Int32(1 - window)...Int32(0)).reshaped(1, 1, 1, window)
+        var stripIndices: [MLXArray] = []
+        stripIndices.reserveCapacity((length + stripLen - 1) / stripLen)
+        var subStart = 0
+        while subStart < length {
+            let subEnd = min(length, subStart + stripLen)
+            let subLen = subEnd - subStart
+            let subStartQPos = columns - length + subStart
+            let qSub = q[0..., 0..., subStart ..< subEnd, 0...]
+            let wSub = headWeights[0..., subStart ..< subEnd, 0...]
+            let scores: MLXArray
+            if let fused = Ernie55Kernels.mlaIndexScores(
+                q: qSub, k: keys, weights: wSub,
+                startQPos: subStartQPos, window: useRadixTopK ? window : 0)
+            {
+                scores = fused
+            } else {
+                let dots = maximum(matmul(qSub, keys.swappedAxes(-1, -2)), 0).asType(.float32)
+                scores = (dots * wSub.transposed(0, 2, 1).expandedDimensions(axis: -1))
+                    .sum(axis: 1, keepDims: true)
+            }
+            if useRadixTopK,
+                let fastIndices = Ernie55Kernels.mlaTopKSelect(
+                    scores: scores, startQPos: subStartQPos, topK: topK, window: window)
+            {
+                stripIndices.append(fastIndices)
+            } else {
+                let qPos = MLXArray(Int32(subStartQPos)..<Int32(subStartQPos + subLen))
+                    .reshaped(1, 1, subLen, 1)
+                let olderLimit = qPos - Int32(window)
+                let older = keyPositions! .<= olderLimit
+                let eligible = `where`(older, scores, MLXArray(-Float.infinity))
+                let rawSelected = argPartition(-eligible, kth: topK - 1, axis: -1)[.ellipsis, ..<topK].asType(.int32)
+                let validSelected = `where`(rawSelected .<= olderLimit, rawSelected, MLXArray(Int32(-1)))
+                let rawRecent = qPos + windowOffsets!
+                let validRecent = `where`(rawRecent .>= Int32(0), rawRecent, MLXArray(Int32(-1)))
+                let combined = concatenated([validSelected, validRecent], axis: -1)
+                let bCombined = combined.dim(0) == batch
+                    ? combined : broadcast(combined, to: [batch, 1, subLen, topK + window])
+                stripIndices.append(bCombined)
+            }
+            subStart = subEnd
+        }
+        let allIndices = stripIndices.count == 1 ? stripIndices[0] : concatenated(stripIndices, axis: 2)
+        return (mask, allIndices, currentKeys)
     }
 }
 
@@ -325,6 +466,11 @@ final class Ernie55MLAAttention: Module {
     @ParameterInfo(key: "attn_sink") var sinks: MLXArray
     private var _embedQueryT: MLXArray?
     private var _unembedValueT: MLXArray?
+    private var _attnSinkBF16: MLXArray?
+    private var _qaKVAWeight: MLXArray?
+    private var _qaKVAScales: MLXArray?
+    private var _qbOGWeight: MLXArray?
+    private var _qbOGScales: MLXArray?
 
     init(
         shape: Ernie55AttentionShape, latentWidth: Int, valueWidth: Int,
@@ -355,9 +501,38 @@ final class Ernie55MLAAttention: Module {
         virtualHeads.prepare()
         let eqT = contiguous(embedQuery.swappedAxes(-1, -2))
         let uvT = contiguous(unembedValue.swappedAxes(-1, -2))
-        eval(eqT, uvT)
+        let sinkBF16 = contiguous(sinks.asType(.bfloat16))
+        eval(eqT, uvT, sinkBF16)
         _embedQueryT = eqT
         _unembedValueT = uvT
+        _attnSinkBF16 = sinkBF16
+        guard ProcessInfo.processInfo.environment["VMLX_ERNIE_FUSE_PROJ"] != "0" else { return }
+        if _qaKVAWeight == nil,
+            let qa = queryDown as? QuantizedLinear, qa.mode == .mxfp8, qa.bias == nil,
+            let kva = keyValue as? QuantizedLinear, kva.mode == .mxfp8, kva.bias == nil,
+            qa.weight.dim(1) == kva.weight.dim(1)
+        {
+            let w = contiguous(concatenated([qa.weight, kva.weight], axis: 0))
+            let s = contiguous(concatenated([qa.scales, kva.scales], axis: 0))
+            eval(w, s)
+            _qaKVAWeight = w
+            _qaKVAScales = s
+            Ernie55Kernels.releaseMXFP8(qa)
+            Ernie55Kernels.releaseMXFP8(kva)
+        }
+        if _qbOGWeight == nil,
+            let qb = queryUp as? QuantizedLinear, qb.mode == .mxfp8, qb.bias == nil,
+            let og = gate as? QuantizedLinear, og.mode == .mxfp8, og.bias == nil,
+            qb.weight.dim(1) == og.weight.dim(1)
+        {
+            let w = contiguous(concatenated([qb.weight, og.weight], axis: 0))
+            let s = contiguous(concatenated([qb.scales, og.scales], axis: 0))
+            eval(w, s)
+            _qbOGWeight = w
+            _qbOGScales = s
+            Ernie55Kernels.releaseMXFP8(qb)
+            Ernie55Kernels.releaseMXFP8(og)
+        }
     }
 
     func callAsFunction(
@@ -366,12 +541,33 @@ final class Ernie55MLAAttention: Module {
         let (batch, length) = (x.dim(0), x.dim(1))
         let latentCache = cache?[0]
         let offset = latentCache?.offset ?? 0
-        let latentQuery = queryNorm(DeepseekV41FP8Rows.apply(queryDown, x))
-        let q = DeepseekV41FP8Rows.apply(queryUp, latentQuery)
-            .reshaped(batch, length, shape.heads, shape.headWidth).transposed(0, 2, 1, 3)
+        let rawQDown: MLXArray
+        let kvProjection: MLXArray
+        if let w = _qaKVAWeight, let s = _qaKVAScales {
+            let combined = Ernie55Kernels.mxfp8Rows(x, weight: w, scales: s)
+                ?? quantizedMM(x, w, scales: s, biases: nil, transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+            rawQDown = combined[.ellipsis, ..<shape.queryRank]
+            kvProjection = combined[.ellipsis, shape.queryRank...]
+        } else {
+            rawQDown = Ernie55Kernels.mxfp8Linear(queryDown, x)
+            kvProjection = Ernie55Kernels.mxfp8Linear(keyValue, x)
+        }
+        let latentQuery = queryNorm(rawQDown)
+        let rawQUp: MLXArray
+        let rawGate: MLXArray?
+        if let w = _qbOGWeight, let s = _qbOGScales {
+            let combined = Ernie55Kernels.mxfp8Rows(latentQuery, weight: w, scales: s)
+                ?? quantizedMM(latentQuery, w, scales: s, biases: nil, transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+            let qWidth = shape.heads * shape.headWidth
+            rawQUp = combined[.ellipsis, ..<qWidth]
+            rawGate = combined[.ellipsis, qWidth...]
+        } else {
+            rawQUp = Ernie55Kernels.mxfp8Linear(queryUp, latentQuery)
+            rawGate = nil
+        }
+        let q = rawQUp.reshaped(batch, length, shape.heads, shape.headWidth).transposed(0, 2, 1, 3)
         let qPlain = q[.ellipsis, ..<plainWidth]
         let qPos = rotary(q[.ellipsis, plainWidth...], offset: offset)
-        let kvProjection = DeepseekV41FP8Rows.apply(keyValue, x)
         let currentKV = keyValueNorm(kvProjection[.ellipsis, ..<latentWidth]).expandedDimensions(axis: 1)
         let currentKPos = rotary(kvProjection[.ellipsis, latentWidth...].expandedDimensions(axis: 1), offset: offset)
         var kv = currentKV
@@ -385,28 +581,89 @@ final class Ernie55MLAAttention: Module {
                 .mla(offset: offset, kv: currentKV, kPos: currentKPos, indexKeys: selection.currentKeys))
         }
         var mask = selection.mask
-        if let indices = selection.indices {
+        let sparseIndices = selection.indices
+        let gatheredAllValid = (length == 1 && sparseIndices != nil)
+        if length == 1, let indices = sparseIndices {
             let takeRows = indices[0..., 0..., 0, 0..., .newAxis]
             kv = takeAlong(kv, takeRows, axis: 2)
             kPos = takeAlong(kPos, takeRows, axis: 2)
-            mask = takeAlong(mask, indices, axis: -1)
         }
         let scale: Float = 1 / sqrt(Float(shape.headWidth))
-        let positions = matmul(qPos * scale, kPos.swappedAxes(-1, -2))
-        let bias = `where`(mask, positions, MLXArray(-Float.infinity).asType(positions.dtype))
         let eqT = _embedQueryT ?? embedQuery.swappedAxes(-1, -2)
         let uvT = _unembedValueT ?? unembedValue.swappedAxes(-1, -2)
+        let typedSinks = (qPlain.dtype == .bfloat16 ? _attnSinkBF16 : nil) ?? sinks.asType(qPlain.dtype)
         // Use absorbed MLA for 1-token decode and 2...16-row DSpark verify (same arithmetic, avoids expanding KV).
         let absorbed = length <= 16
-        let queries = absorbed ? matmul(qPlain, eqT) : qPlain
-        let keys = absorbed ? kv : matmul(kv, embedQuery)
-        let values = absorbed ? kv : matmul(kv, uvT)
-        let attention = MLXFast.scaledDotProductAttention(
-            queries: queries, keys: keys, values: values, scale: scale, mask: bias,
-            sinks: sinks.asType(queries.dtype))
-        let out = absorbed ? matmul(attention, uvT) : attention
+        let out: MLXArray
+        if gatheredAllValid {
+            let positions = matmul(qPos * scale, kPos.swappedAxes(-1, -2))
+            let qAbs = matmul(qPlain, eqT)
+            let attention = MLXFast.scaledDotProductAttention(
+                queries: qAbs, keys: kv, values: kv, scale: scale, mask: positions,
+                sinks: typedSinks)
+            out = matmul(attention, uvT)
+        } else if length > 1, let indices = sparseIndices {
+            // Long-context sparse absorbed MLA prefill: each query attends only to its topK + window
+            // latent KV rows directly via Metal gather-attention — zero 16x KV expansion, zero O(L*S)
+            // positional bias matrix, constant memory and FLOPs per token up to 1M context.
+            let qAbs = matmul(qPlain, eqT)
+            if let fused = Ernie55Kernels.sparseMLAPrefill(
+                qAbs: qAbs, qPos: qPos, kv: kv, kPos: kPos,
+                indices: indices, sinks: typedSinks, scale: scale)
+            {
+                out = matmul(fused, uvT)
+            } else {
+                // CPU/fallback path: reconstruct dense sparse mask from selected indices.
+                let validIdx = maximum(indices, Int32(0))
+                let marked = putAlong(
+                    MLXArray.zeros([batch, 1, length, kv.dim(2)], dtype: .bool),
+                    validIdx, values: indices .>= Int32(0), axis: -1)
+                let sparseMask = marked & mask
+                let positions = matmul(qPos * scale, kPos.swappedAxes(-1, -2))
+                let bias = `where`(sparseMask, positions, MLXArray(-Float.infinity).asType(positions.dtype))
+                let attention = MLXFast.scaledDotProductAttention(
+                    queries: qAbs, keys: kv, values: kv, scale: scale, mask: bias, sinks: typedSinks)
+                out = matmul(attention, uvT)
+            }
+        } else if !absorbed && length >= 512 {
+            // 512-strip chunked MLA prefill: avoids materializing O(L * S) [64, 2048, S] positional bias.
+            let keys = matmul(kv, embedQuery)
+            let values = matmul(kv, uvT)
+            let kPosT = kPos.swappedAxes(-1, -2)
+            let negInf = MLXArray(-Float.infinity).asType(qPos.dtype)
+            let subSize = 512
+            var chunks: [MLXArray] = []
+            chunks.reserveCapacity((length + subSize - 1) / subSize)
+            var subStart = 0
+            while subStart < length {
+                let subEnd = min(length, subStart + subSize)
+                let qPlainSub = qPlain[0..., 0..., subStart ..< subEnd, 0...]
+                let qPosSub = qPos[0..., 0..., subStart ..< subEnd, 0...]
+                let posSub = matmul(qPosSub * scale, kPosT)
+                let maskSub = mask.ndim == 2
+                    ? mask[subStart ..< subEnd, 0...]
+                    : mask[.ellipsis, subStart ..< subEnd, 0...]
+                let biasSub = `where`(maskSub, posSub, negInf)
+                chunks.append(MLXFast.scaledDotProductAttention(
+                    queries: qPlainSub, keys: keys, values: values, scale: scale, mask: biasSub,
+                    sinks: typedSinks))
+                subStart = subEnd
+            }
+            out = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 2)
+        } else {
+            let positions = matmul(qPos * scale, kPos.swappedAxes(-1, -2))
+            let bias = `where`(mask, positions, MLXArray(-Float.infinity).asType(positions.dtype))
+            let queries = absorbed ? matmul(qPlain, eqT) : qPlain
+            let keys = absorbed ? kv : matmul(kv, embedQuery)
+            let values = absorbed ? kv : matmul(kv, uvT)
+            let attention = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: keys, values: values, scale: scale, mask: bias,
+                sinks: typedSinks)
+            out = absorbed ? matmul(attention, uvT) : attention
+        }
         let mixed = virtualHeads(out.transposed(0, 2, 1, 3)).reshaped(batch, length, -1)
-        return DeepseekV41FP8Rows.apply(output, mixed * sigmoid(DeepseekV41FP8Rows.apply(gate, latentQuery)))
+        let gateInput = rawGate ?? Ernie55Kernels.mxfp8Linear(gate, latentQuery)
+        return Ernie55Kernels.mxfp8Linear(output, mixed * sigmoid(gateInput))
     }
 
     func commitCapturedPrefix(

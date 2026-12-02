@@ -122,6 +122,21 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// Applies to every resident coordinator on this root without unloading
     /// models. Raises take effect immediately; decreases are enforced on the
     /// next serialized store, so a settings edit never deletes synchronously.
+    /// Process-wide interactive main-chat chain IDs whose disk prefix snapshots
+    /// must not be displaced by subagents, background workflows, or API traffic.
+    private static let protectedChainsLock = OSAllocatedUnfairLock(initialState: Set<String>())
+
+    /// Register the active interactive main-chat chain IDs protected from
+    /// eviction by non-protected background/subagent/API runs.
+    public static func setProtectedChains(_ chainIds: Set<String>) {
+        protectedChainsLock.withLock { $0 = chainIds }
+    }
+
+    /// Snapshot of currently protected interactive chain IDs.
+    public static var protectedChains: Set<String> {
+        protectedChainsLock.withLock { $0 }
+    }
+
     public func updateDiskCap(bytes: Int) {
         CombinedDiskCacheQuotaLock.shared.lock()
         defer { CombinedDiskCacheQuotaLock.shared.unlock() }
@@ -1018,18 +1033,31 @@ public final class CacheCoordinator: @unchecked Sendable {
                     ftrace("probe boundary=\(boundary) skipped: restore was rejected earlier\(saltTag)")
                     return nil
                 }
-                let ssmStates = resolveSSMStates(
-                    forTokens: prefix,
-                    boundary: boundary,
-                    diskArrays: arrays,
-                    mediaSalt: probeSalt,
-                    chainId: chainId)
+                // When the v2 payload carries recurrent state natively in-file
+                // (`mamba_{i}_state0/1`, ZAYA CCA) and no separate sidecar is
+                // required, skip the `SSMStateCache` / `SSMCompanionDiskStore`
+                // lookup: the store path intentionally did not write a sidecar,
+                // so probing it always misses in RAM + SQLite and records a
+                // spurious `ssmStats.misses` increment on every real L2 hit.
+                let hasNativeV2Recurrent =
+                    isHybrid
+                    && !requiresSeparateRecurrentPayload
+                    && TQDiskSerializer.formatVersion(of: arrays) >= 2
+                let ssmStates: [MLXArray]? = hasNativeV2Recurrent
+                    ? nil
+                    : resolveSSMStates(
+                        forTokens: prefix,
+                        boundary: boundary,
+                        diskArrays: arrays,
+                        mediaSalt: probeSalt,
+                        chainId: chainId)
                 if hasRequiredHybridSSM(ssmStates, diskArrays: arrays) {
                     touchSuccessfulDiskRestore(
                         matchedTokens: prefix,
                         matchedBoundary: boundary,
                         mediaSalt: probeSalt,
-                        chainId: chainId)
+                        chainId: chainId,
+                        touchCompanion: !hasNativeV2Recurrent)
                     ftrace("HIT \(source.detail.rawValue) boundary=\(boundary) remaining=\(tokens.count - boundary) ssm=\(ssmStates?.count ?? -1) fmtV=\(TQDiskSerializer.formatVersion(of: arrays))\(saltTag)")
                     return .hit(
                         matchedTokens: boundary,
@@ -1324,7 +1352,8 @@ public final class CacheCoordinator: @unchecked Sendable {
         matchedTokens: [Int],
         matchedBoundary: Int,
         mediaSalt: String?,
-        chainId: String? = nil
+        chainId: String? = nil,
+        touchCompanion: Bool = true
     ) {
         guard let diskCache else { return }
         let recency = Date()
@@ -1339,7 +1368,7 @@ public final class CacheCoordinator: @unchecked Sendable {
             diskCache.assignChain(tokens: matchedTokens, mediaSalt: mediaSalt, chainId: chainId)
         }
         diskCache.recordAcceptedHit()
-        if isHybrid {
+        if isHybrid, touchCompanion {
             _ = ssmStateCache.diskStore?.touchRecency(
                 tokens: matchedTokens,
                 boundary: matchedBoundary,
@@ -2014,7 +2043,8 @@ public final class CacheCoordinator: @unchecked Sendable {
 
         let selectStart = DispatchTime.now().uptimeNanoseconds
         let plan = DiskQuotaPlanner.plan(
-            rows: rows, capBytes: planCap, activeChain: activeChain, activeModelKey: diskCache.modelKey)
+            rows: rows, capBytes: planCap, activeChain: activeChain,
+            activeModelKey: diskCache.modelKey, protectedChains: Self.protectedChains)
         let selectMs = msSince(selectStart)
         guard !plan.evict.isEmpty else { return }
 

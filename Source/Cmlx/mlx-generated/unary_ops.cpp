@@ -373,7 +373,8 @@ struct fp8_e8m0 {
       bits = 0xFF;
       return;
     }
-    if (x < 0.0f) {
+    // 0 and -0 have no finite log2. They get the smallest scale.
+    if (!(x > 0.0f)) {
       bits = 0x00;
       return;
     }
@@ -700,7 +701,14 @@ struct LogicalNot {
 struct Negative {
   template <typename T>
   T operator()(T x) thread {
-    return -x;
+    // -MIN overflows. Negate in the unsigned type, which wraps.
+    if constexpr (metal::is_same_v<T, int32_t>) {
+      return as_type<int32_t>(0u - as_type<uint32_t>(x));
+    } else if constexpr (metal::is_same_v<T, int64_t>) {
+      return as_type<int64_t>(0ul - as_type<uint64_t>(x));
+    } else {
+      return -x;
+    }
   };
 };
 
@@ -743,6 +751,13 @@ struct Sign {
     auto r = hypot(x.real, x.imag);
     return {x.real / r, x.imag / r};
   };
+};
+
+struct SignBit {
+  template <typename T>
+  bool operator()(T x) thread {
+    return metal::signbit(x);
+  }
 };
 
 struct Sin {

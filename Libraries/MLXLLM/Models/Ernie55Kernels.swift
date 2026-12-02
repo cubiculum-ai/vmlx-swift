@@ -737,17 +737,395 @@ enum Ernie55Kernels {
             threadGroup: (128, 1, 1),
             outputShapes: [[rows, experts]],
             outputDTypes: [.float32])[0]
-        let picked = routerTopKKernel(
-            [scores, correction, expertScale],
-            template: [("E", experts), ("TOPK", count), ("NORMALIZE", normalize)],
-            grid: (experts, rows, 1),
-            threadGroup: (experts, 1, 1),
-            outputShapes: [[1, rows, count], [1, rows, count]],
-            outputDTypes: [.uint32, .float32])
-        return (picked[0], picked[1])
+        let picked = routeTopK(
+            scores, correction: correction, expertScale: expertScale, count: count, normalize: normalize)!
+        return (picked.indices.reshaped(1, rows, count), picked.weights.reshaped(1, rows, count))
         #else
         return nil
         #endif
+    }
+
+    #if canImport(Metal)
+    /// Single-dispatch exact top-K over 512 experts (256 threads / 8 simdgroups, 2 experts per thread).
+    /// Handles both decode/verify (T=1..16) and prefill (T up to 65535).
+    private static let multiRouterTopKKernel = MLXFast.metalKernel(
+        name: "ernie55_multi_router_topk_256",
+        inputNames: ["scores", "correction", "expertScale"],
+        outputNames: ["indices", "weights"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint row  = threadgroup_position_in_grid.y;
+
+            const device float* s_row = scores + size_t(row) * 512u;
+            float r0 = s_row[tid];
+            float r1 = s_row[tid + 256u];
+            float v0 = r0 + float(correction[tid]);
+            float v1 = r1 + float(correction[tid + 256u]);
+
+            threadgroup float sg_val[8];
+            threadgroup uint  sg_idx[8];
+            threadgroup uint  win_idx_sh;
+            threadgroup uint  picked_idx[TOPK];
+            threadgroup float picked_raw[TOPK];
+
+            for (uint k = 0u; k < uint(TOPK); ++k) {
+                float bv = (v0 >= v1) ? v0 : v1;
+                uint  bi = (v0 >= v1) ? tid : (tid + 256u);
+                float sm = simd_max(bv);
+                uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    sg_val[sg] = sm;
+                    sg_idx[sg] = si;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    float best_v = sg_val[0];
+                    uint  best_i = sg_idx[0];
+                    for (uint s = 1u; s < 8u; ++s) {
+                        if (sg_val[s] > best_v || (sg_val[s] == best_v && sg_idx[s] < best_i)) {
+                            best_v = sg_val[s];
+                            best_i = sg_idx[s];
+                        }
+                    }
+                    win_idx_sh = best_i;
+                    picked_idx[k] = best_i;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint w = win_idx_sh;
+                if (tid == w) {
+                    picked_raw[k] = r0;
+                    v0 = -INFINITY;
+                } else if (tid + 256u == w) {
+                    picked_raw[k] = r1;
+                    v1 = -INFINITY;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float raw = (lane < uint(TOPK)) ? picked_raw[lane] : 0.0f;
+                float denom = metal::max(simd_sum(raw), 1e-20f);
+                if (lane < uint(TOPK)) {
+                    uint id = picked_idx[lane];
+                    float w = NORMALIZE ? (raw / denom) : raw;
+                    indices[size_t(row) * uint(TOPK) + lane] = id;
+                    weights[size_t(row) * uint(TOPK) + lane] = w * float(expertScale[id]);
+                }
+            }
+            """)
+    #endif
+
+    static func routeTopK(
+        _ scores: MLXArray, correction: MLXArray, expertScale: MLXArray,
+        count: Int, normalize: Bool
+    ) -> (indices: MLXArray, weights: MLXArray)? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            scores.dim(-1) == 512, count > 0, count <= 32, scores.dtype == .float32
+        else { return nil }
+        let lead = Array(scores.shape.dropLast())
+        let rows = scores.size / 512
+        guard rows >= 1 && rows <= 65535 else { return nil }
+        let picked = multiRouterTopKKernel(
+            [contiguous(scores.reshaped(rows, 512)),
+             contiguous(correction.asType(.float32)),
+             contiguous(expertScale.asType(.float32))],
+            template: [("TOPK", count), ("NORMALIZE", normalize)],
+            grid: (256, rows, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[rows, count], [rows, count]],
+            outputDTypes: [.uint32, .float32])
+        return (picked[0].reshaped(lead + [count]), picked[1].reshaped(lead + [count]))
+        #else
+        return nil
+        #endif
+    }
+
+    // MARK: - 3b. Fused LatentMoE: Shared SiTU + Latent RMSNorm + Concat
+
+    #if canImport(Metal)
+    private static let sharedSiTULatentNormConcatKernel = MLXFast.metalKernel(
+        name: "ernie55_shared_situ_latent_norm_concat",
+        inputNames: ["proj", "comb", "norm_w", "floats"],
+        outputNames: ["out"],
+        source: """
+            const uint tid  = thread_position_in_threadgroup.x;
+            const uint sg   = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint row  = threadgroup_position_in_grid.y;
+
+            const float beta = floats[0];
+            const float lbeta = floats[1];
+            const float norm_eps = floats[2];
+
+            const device T* p_row = proj + size_t(row) * uint(P_DIM);
+            const device T* c_row = comb + size_t(row) * uint(L_DIM);
+            device T* o_row = out + size_t(row) * uint(S_DIM + L_DIM);
+
+            for (uint i = tid; i < uint(S_DIM); i += 256u) {
+                float g = float(p_row[i]);
+                float u = float(p_row[uint(S_DIM) + i]);
+                float sig = 1.0f / (1.0f + metal::precise::exp(-g));
+                float g_act = beta * metal::precise::tanh(g / beta) * sig;
+                float u_act = lbeta * metal::precise::tanh(u / lbeta);
+                o_row[i] = T(g_act * u_act);
+            }
+
+            threadgroup float sg_sq[8];
+            float sq = 0.0f;
+            for (uint j = tid; j < uint(L_DIM); j += 256u) {
+                float v = float(c_row[j]);
+                sq += v * v;
+            }
+            float sg_s = simd_sum(sq);
+            if (lane == 0u) sg_sq[sg] = sg_s;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float total_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3]
+                           + sg_sq[4] + sg_sq[5] + sg_sq[6] + sg_sq[7];
+            float inv_rms = metal::precise::rsqrt(total_sq / float(L_DIM) + norm_eps);
+            for (uint j = tid; j < uint(L_DIM); j += 256u) {
+                float v = float(c_row[j]);
+                o_row[uint(S_DIM) + j] = T(v * inv_rms * float(norm_w[j]));
+            }
+            """)
+    #endif
+
+    static func sharedSiTULatentNormConcat(
+        proj: MLXArray, combined: MLXArray, normWeight: MLXArray,
+        sharedWidth: Int, gateCap: Float, upCap: Float, normEps: Float
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            proj.dtype == combined.dtype,
+            [.bfloat16, .float16, .float32].contains(combined.dtype)
+        else { return nil }
+        let pDim = proj.dim(-1)
+        let lDim = combined.dim(-1)
+        guard pDim >= 2 * sharedWidth, sharedWidth > 0, lDim > 0 else { return nil }
+        let rows = combined.size / lDim
+        guard rows >= 1 && rows <= 65535 else { return nil }
+        let lead = Array(combined.shape.dropLast())
+        let nw = normWeight.dtype == combined.dtype ? normWeight : normWeight.asType(combined.dtype)
+        let floats = MLXArray([gateCap, upCap, normEps])
+        let out = sharedSiTULatentNormConcatKernel(
+            [contiguous(proj.reshaped(rows, pDim)), contiguous(combined.reshaped(rows, lDim)),
+             contiguous(nw), floats],
+            template: [("T", combined.dtype), ("P_DIM", pDim), ("S_DIM", sharedWidth), ("L_DIM", lDim)],
+            grid: (256, rows, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[rows, sharedWidth + lDim]],
+            outputDTypes: [combined.dtype])[0]
+        return out.reshaped(lead + [sharedWidth + lDim])
+        #else
+        return nil
+        #endif
+    }
+
+    // MARK: - 3c. Native MXFP8 Multi-Vector GEMV (2D & 3D Grouped, T = 1..8)
+
+    #if canImport(Metal)
+    /// OCP FP8 E4M3FN lookup table (0x7F and 0xFF are NaN -> 0.0f).
+    private static let e4m3LutHeader: String = {
+        var entries: [String] = []
+        entries.reserveCapacity(256)
+        for byte in 0 ..< 256 {
+            let sign: Float = (byte & 0x80) != 0 ? -1.0 : 1.0
+            let expBits = (byte >> 3) & 0xF
+            let mantBits = byte & 0x7
+            let val: Float
+            if expBits == 0xF && mantBits == 0x7 {
+                val = 0.0
+            } else if expBits == 0 {
+                val = sign * ldexpf(Float(mantBits), -9)
+            } else {
+                val = sign * ldexpf(1.0 + Float(mantBits) / 8.0, Int32(expBits - 7))
+            }
+            if val == 0 {
+                entries.append("0.0f")
+            } else {
+                entries.append(String(format: "%.9e", val) + "f")
+            }
+        }
+        return """
+            #include <metal_stdlib>
+            using namespace metal;
+            constant float E4M3_LUT[256] = { \(entries.joined(separator: ", ")) };
+            """
+    }()
+
+    /// Barrier-free zero-spill (~28 regs) MXFP8 multi-vector GEMV for 2D (G=1) and 3D grouped (G>1).
+    /// Reads 8-bit E4M3 weights (`uint2` = 8 bytes) + 1 UE8M0 scale byte ONCE across up to 8 rows.
+    private static let mxfp8MultiGemvKernel = MLXFast.metalKernel(
+        name: "ernie55_mxfp8_multi_gemv",
+        inputNames: ["x", "w", "scales"],
+        outputNames: ["out"],
+        source: """
+            const uint sgi = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.y;
+            const uint K = uint(x_shape[2]);
+            const uint N = uint(w_shape[w_ndim - 2]);
+            const uint row0 = threadgroup_position_in_grid.x * (4u * uint(RPS)) + sgi * uint(RPS);
+            if (row0 >= N) return;
+
+            const uint r_valid = metal::min(uint(RPS), N - row0);
+            const uint KW = K >> 2;
+            const uint NG = K >> 5;
+            const uint lane_g = lane >> 2;
+
+            float acc[ROWS][RPS];
+            #pragma clang loop unroll(full)
+            for (uint v = 0u; v < uint(ROWS); ++v) {
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < uint(RPS); ++r) {
+                    acc[v][r] = 0.0f;
+                }
+            }
+
+            const device XT* x_g = x + size_t(g) * size_t(ROWS) * K;
+            const device uint* w0 = w + (size_t(g) * N + row0) * KW;
+            const device uchar* s0 = scales + (size_t(g) * N + row0) * NG;
+
+            for (uint k0 = 0u; k0 < K; k0 += 256u) {
+                const uint k_lane = k0 + lane * 8u;
+                const uint g_idx = (k0 >> 5) + lane_g;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < uint(RPS); ++r) {
+                    if (r < r_valid) {
+                        const device uint2* wr = (const device uint2*)(w0 + size_t(r) * KW + (k_lane >> 2));
+                        const uint2 p = *wr;
+                        const uint p0 = p.x;
+                        const uint p1 = p.y;
+                        const float sc = as_type<float>(uint(s0[size_t(r) * NG + g_idx]) << 23);
+                        const float4 w_lo = float4(
+                            E4M3_LUT[p0 & 0xFFu],
+                            E4M3_LUT[(p0 >> 8) & 0xFFu],
+                            E4M3_LUT[(p0 >> 16) & 0xFFu],
+                            E4M3_LUT[p0 >> 24]) * sc;
+                        const float4 w_hi = float4(
+                            E4M3_LUT[p1 & 0xFFu],
+                            E4M3_LUT[(p1 >> 8) & 0xFFu],
+                            E4M3_LUT[(p1 >> 16) & 0xFFu],
+                            E4M3_LUT[p1 >> 24]) * sc;
+                        #pragma clang loop unroll(full)
+                        for (uint v = 0u; v < uint(ROWS); ++v) {
+                            const device XT* xp = x_g + size_t(v) * K + k_lane;
+                            float4 x_lo = float4(*(const device vec<XT, 4>*)(xp));
+                            float4 x_hi = float4(*(const device vec<XT, 4>*)(xp + 4u));
+                            acc[v][r] += dot(x_lo, w_lo) + dot(x_hi, w_hi);
+                        }
+                    }
+                }
+            }
+
+            #pragma clang loop unroll(full)
+            for (uint v = 0u; v < uint(ROWS); ++v) {
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < uint(RPS); ++r) {
+                    float total = simd_sum(acc[v][r]);
+                    if (lane == 0u && r < r_valid) {
+                        out[(size_t(g) * uint(ROWS) + v) * N + row0 + r] = OT(total);
+                    }
+                }
+            }
+            """,
+        header: e4m3LutHeader,
+        ensureRowContiguous: true)
+    #endif
+
+    static func mxfp8MultiGemv(_ x: MLXArray, weight: MLXArray, scales: MLXArray) -> MLXArray? {
+        #if canImport(Metal)
+        guard ProcessInfo.processInfo.environment["VMLX_ERNIE_FAST_MXFP8"] != "0",
+            Device.defaultDevice().deviceType == .gpu,
+            [.bfloat16, .float16, .float32].contains(x.dtype),
+            weight.dtype == .uint32, scales.dtype == .uint8
+        else { return nil }
+        let K = x.dim(-1)
+        guard K > 0, K % 256 == 0 else { return nil }
+        let G: Int
+        let T: Int
+        let N: Int
+        let x3: MLXArray
+        let outShape: [Int]
+        if weight.ndim == 3 {
+            // Grouped 3D MXFP8 projection: weight [G, N, K/4], scales [G, N, K/32].
+            G = weight.dim(0)
+            N = weight.dim(1)
+            guard scales.ndim == 3, scales.dim(0) == G, scales.dim(1) == N,
+                weight.dim(2) == K / 4, scales.dim(2) == K / 32
+            else { return nil }
+            if x.ndim == 3, x.dim(0) == G {
+                T = x.dim(1)
+                x3 = x
+                outShape = [G, T, N]
+            } else if x.ndim == 4, x.dim(0) == 1, x.dim(1) == G {
+                T = x.dim(2)
+                x3 = x.reshaped(G, T, K)
+                outShape = [1, G, T, N]
+            } else {
+                return nil
+            }
+        } else if weight.ndim == 2 {
+            G = 1
+            N = weight.dim(0)
+            guard scales.ndim == 2, scales.dim(0) == N,
+                weight.dim(1) == K / 4, scales.dim(1) == K / 32
+            else { return nil }
+            T = x.size / K
+            x3 = x.reshaped(1, T, K)
+            outShape = Array(x.shape.dropLast()) + [N]
+        } else {
+            return nil
+        }
+        guard (1 ... 8).contains(T) else { return nil }
+        let rps = (G * N) >= 4096 ? 2 : 1
+        let nTG = (N + 4 * rps - 1) / (4 * rps)
+        let y = mxfp8MultiGemvKernel(
+            [x3, weight, scales],
+            template: [
+                ("XT", x.dtype),
+                ("OT", x.dtype),
+                ("ROWS", T),
+                ("RPS", rps),
+            ],
+            grid: (nTG * 128, G, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[G, T, N]],
+            outputDTypes: [x.dtype])[0]
+        return y.reshaped(outShape)
+        #else
+        return nil
+        #endif
+    }
+
+    static func releaseMXFP8(_ linear: QuantizedLinear) {
+        linear.update(parameters: ModuleParameters.unflattened([
+            "weight": MLXArray.zeros([1, 1], dtype: .uint32),
+            "scales": MLXArray.zeros([1, 1], dtype: .uint8),
+        ]))
+    }
+
+    static func mxfp8Linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
+        if let q = linear as? QuantizedLinear, q.mode == .mxfp8, q.bias == nil {
+            if let fast = mxfp8MultiGemv(x, weight: q.weight, scales: q.scales) {
+                return fast
+            }
+            return quantizedMM(
+                x, q.weight, scales: q.scales, biases: nil,
+                transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
+        }
+        return linear(x)
+    }
+
+    static func mxfp8Rows(_ x: MLXArray, weight: MLXArray, scales: MLXArray) -> MLXArray? {
+        guard weight.dtype == .uint32, scales.dtype == .uint8 else { return nil }
+        if let fast = mxfp8MultiGemv(x, weight: weight, scales: scales) {
+            return fast
+        }
+        return quantizedMM(
+            x, weight, scales: scales, biases: nil,
+            transpose: true, groupSize: 32, bits: 8, mode: .mxfp8)
     }
 
     // MARK: - 4. Fused BF16 LM Head + MultiMax (1...8 rows)
@@ -1071,6 +1449,1389 @@ enum Ernie55Kernels {
             outputShapes: [[1, heads, rows, 512], [1, 1, rows, 512]],
             outputDTypes: [query.dtype, rawKV.dtype])
         return (out[0], out[1])
+        #else
+        return nil
+        #endif
+    }
+
+    #if canImport(Metal)
+    private static let dsparkMarkovStage1Kernel = MLXFast.metalKernel(
+        name: "ernie55_dspark_markov_s1",
+        inputNames: ["base_row", "w2", "trans", "ranges", "ts"],
+        outputNames: ["blk_val", "blk_idx"],
+        source: """
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint n_tg = threadgroups_per_grid.x;
+
+            threadgroup float t_smem[256];
+            t_smem[tid] = float(trans[tid]);
+            threadgroup float sg_val[8];
+            threadgroup uint  sg_idx[8];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float tv0 = t_smem[lane * 8u + 0u];
+            float tv1 = t_smem[lane * 8u + 1u];
+            float tv2 = t_smem[lane * 8u + 2u];
+            float tv3 = t_smem[lane * 8u + 3u];
+            float tv4 = t_smem[lane * 8u + 4u];
+            float tv5 = t_smem[lane * 8u + 5u];
+            float tv6 = t_smem[lane * 8u + 6u];
+            float tv7 = t_smem[lane * 8u + 7u];
+
+            const float r0 = ranges[0], r1 = ranges[1], r2 = ranges[2], r3 = ranges[3];
+            const float t0 = ts[0], t1 = ts[1], t2 = ts[2], t3 = ts[3];
+
+            float best_v = -1e38f;
+            uint best_i = 0u;
+            const uint global_sg = tg * 8u + sg;
+            const uint stride_sg = n_tg * 8u;
+
+            for (uint v = global_sg; v < uint(V); v += stride_sg) {
+                const device bfloat16_t* wp = w2 + size_t(v) * 256u + lane * 8u;
+                float4 w_lo = float4(*(const device vec<bfloat16_t, 4>*)(wp));
+                float4 w_hi = float4(*(const device vec<bfloat16_t, 4>*)(wp + 4u));
+                float d = w_lo.x * tv0 + w_lo.y * tv1 + w_lo.z * tv2 + w_lo.w * tv3
+                        + w_hi.x * tv4 + w_hi.y * tv5 + w_hi.z * tv6 + w_hi.w * tv7;
+                float dot_v = simd_sum(d);
+                if (lane == 0u) {
+                    float val = base_row[v] + float(bfloat16_t(dot_v));
+                    float a = metal::max(r0 - val, 0.0f);
+                    float b = metal::max(val - r1, 0.0f);
+                    float c = metal::max(r2 - val, 0.0f);
+                    float e = metal::max(val - r3, 0.0f);
+                    val = val + t0 * a + t1 * b + t2 * (c * c) + t3 * (e * e);
+                    if (val > best_v) {
+                        best_v = val;
+                        best_i = v;
+                    }
+                }
+            }
+            if (lane == 0u) {
+                sg_val[sg] = best_v;
+                sg_idx[sg] = best_i;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float bv = sg_val[0];
+                uint bi = sg_idx[0];
+                for (uint s = 1u; s < 8u; s++) {
+                    if (sg_val[s] > bv || (sg_val[s] == bv && sg_idx[s] < bi)) {
+                        bv = sg_val[s];
+                        bi = sg_idx[s];
+                    }
+                }
+                blk_val[tg] = bv;
+                blk_idx[tg] = bi;
+            }
+            """)
+    #endif
+
+    /// Single-pass fused argmax_v MultiMax(baseRow[v] + (markovHead @ transition)[v]).
+    static func dsparkMarkovArgmax(
+        baseRow: MLXArray, markovHead: MLXArray, transition: MLXArray,
+        ranges: MLXArray, ts: MLXArray
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            markovHead.ndim == 2, markovHead.dim(1) == 256,
+            markovHead.dtype == .bfloat16,
+            baseRow.ndim == 1, baseRow.dim(0) == markovHead.dim(0)
+        else { return nil }
+        let vocab = markovHead.dim(0)
+        let nTG = 512
+        let out = dsparkMarkovStage1Kernel(
+            [contiguous(baseRow.asType(.float32)), contiguous(markovHead),
+             contiguous(transition.asType(.bfloat16)),
+             contiguous(ranges.asType(.float32)), contiguous(ts.asType(.float32))],
+            template: [("V", vocab)],
+            grid: (nTG * 256, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[nTG], [nTG]],
+            outputDTypes: [.float32, .uint32])
+        let winner = argMax(out[0])
+        return out[1][winner].asType(.int32)
+        #else
+        return nil
+        #endif
+    }
+
+    // MARK: Sparse MLA & HCA Long-Context Kernels (MMA Indexer + Exact Radix Top-K + MMA Sparse MLA + MMA HCA)
+
+    #if canImport(Metal)
+    /// Single-row (T = 1) fused MLA indexer scores: reads k once with vectorized bfloat4 loads.
+    private static let mlaIndexScoresKernel = MLXFast.metalKernel(
+        name: "ernie55_mla_index_scores",
+        inputNames: ["q", "k", "w"],
+        outputNames: ["scores"],
+        source: """
+            constexpr int D = 128;
+            constexpr int KEYS_PER_TG = 64;
+            uint cBlock = threadgroup_position_in_grid.x;
+            uint t = threadgroup_position_in_grid.y;
+            uint b = threadgroup_position_in_grid.z;
+            uint tid = thread_position_in_threadgroup.x;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+            int T = q_shape[2];
+            int S = k_shape[2];
+
+            threadgroup bfloat16_t qTile[H][D];
+            threadgroup float wTile[H];
+            for (int idx = int(tid); idx < H * (D / 4); idx += 256) {
+                int h = idx / (D / 4);
+                int d4 = (idx % (D / 4)) * 4;
+                *(threadgroup vec<bfloat16_t, 4>*)(&qTile[h][d4]) =
+                    *(const device vec<bfloat16_t, 4>*)(q + (((size_t)b * H + h) * T + t) * D + d4);
+            }
+            if (int(tid) < H) {
+                wTile[tid] = w[((size_t)b * T + t) * H + tid];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            int cBase = int(cBlock) * KEYS_PER_TG;
+            size_t kHeadBase = (size_t)b * S * D;
+            size_t outBase = ((size_t)b * T + t) * S;
+
+            for (int kk = int(sg); kk < KEYS_PER_TG; kk += 8) {
+                int c = cBase + kk;
+                if (c >= S) break;
+                size_t kOff = kHeadBase + (size_t)c * D + lane * 4u;
+                float4 kv = float4(*(const device vec<bfloat16_t, 4>*)(k + kOff));
+                float total = 0.f;
+                for (int h = 0; h < H; ++h) {
+                    float4 qv = float4(*(threadgroup vec<bfloat16_t, 4>*)(&qTile[h][lane * 4u]));
+                    float s = simd_sum(kv.x * qv.x + kv.y * qv.y + kv.z * qv.z + kv.w * qv.w);
+                    if (s > 0.f) total += wTile[h] * s;
+                }
+                if (lane == 0) {
+                    scores[outBase + c] = total;
+                }
+            }
+            """)
+
+    /// Tiled hardware-MMA (`simdgroup_bfloat8x8`) MLA indexer scores for multi-row prefill and DSpark verify.
+    /// Tiles BT=16 queries x BS=64 keys per threadgroup so each key row is read once for 16 queries
+    /// (16x lower DRAM traffic) and all 32x128 dot products execute on matrix units.
+    /// When `meta[1] > 0` (window), blocks strictly beyond `maxOlder = startQPos + tLast - window` return early.
+    private static let mlaIndexScoresMMAKernel = MLXFast.metalKernel(
+        name: "ernie55_mla_index_scores_mma",
+        inputNames: ["q", "k", "w", "meta"],
+        outputNames: ["scores"],
+        source: """
+            constexpr int D = 128;
+            constexpr int BT = 16;
+            constexpr int BS = 64;
+            uint cBlock = threadgroup_position_in_grid.x;
+            uint tBlock = threadgroup_position_in_grid.y;
+            uint b = threadgroup_position_in_grid.z;
+            uint tid = thread_position_in_threadgroup.x;
+            uint sg = simdgroup_index_in_threadgroup;
+            int T = q_shape[2];
+            int S = k_shape[2];
+            int startQPos = meta[0];
+            int window = meta[1];
+
+            int t0 = int(tBlock) * BT;
+            int c0 = int(cBlock) * BS;
+            int tLast = min(T - 1, t0 + BT - 1);
+            if (window > 0 && c0 > startQPos + tLast - window) {
+                return;
+            }
+
+            threadgroup bfloat16_t kTile[BS][D];
+            threadgroup bfloat16_t qTile[BT][D];
+            threadgroup float sBuf[BT][BS + 2];
+
+            // Load kTile[64][128] once for all H heads and BT queries (16 bfloat4 per thread).
+            size_t kHeadBase = (size_t)b * S * D;
+            for (int idx = int(tid); idx < BS * (D / 4); idx += 128) {
+                int kk = idx / (D / 4);
+                int d4 = (idx % (D / 4)) * 4;
+                int c = c0 + kk;
+                vec<bfloat16_t, 4> val = (c < S)
+                    ? *(const device vec<bfloat16_t, 4>*)(k + kHeadBase + (size_t)c * D + d4)
+                    : vec<bfloat16_t, 4>(bfloat16_t(0.f));
+                *(threadgroup vec<bfloat16_t, 4>*)(&kTile[kk][d4]) = val;
+            }
+
+            uint sg_m = (sg >> 1u) * 8u;
+            uint sg_n = (sg & 1u) * 32u;
+            uint myT = tid / 8u;
+            uint myC0 = (tid % 8u) * 8u;
+            int tAbs = t0 + int(myT);
+            float tot[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+            for (int h = 0; h < H; ++h) {
+                size_t qHeadBase = ((size_t)b * H + h) * T * D;
+                for (int idx = int(tid); idx < BT * (D / 4); idx += 128) {
+                    int qt = idx / (D / 4);
+                    int d4 = (idx % (D / 4)) * 4;
+                    int tIdx = t0 + qt;
+                    vec<bfloat16_t, 4> val = (tIdx < T)
+                        ? *(const device vec<bfloat16_t, 4>*)(q + qHeadBase + (size_t)tIdx * D + d4)
+                        : vec<bfloat16_t, 4>(bfloat16_t(0.f));
+                    *(threadgroup vec<bfloat16_t, 4>*)(&qTile[qt][d4]) = val;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 acc0(0.0f), acc1(0.0f), acc2(0.0f), acc3(0.0f);
+                for (int ks = 0; ks < D; ks += 8) {
+                    simdgroup_bfloat8x8 a, b0, b1, b2, b3;
+                    simdgroup_load(a, &qTile[sg_m][ks], D);
+                    simdgroup_load(b0, &kTile[sg_n + 0u][ks], D, ulong2(0, 0), true);
+                    simdgroup_load(b1, &kTile[sg_n + 8u][ks], D, ulong2(0, 0), true);
+                    simdgroup_load(b2, &kTile[sg_n + 16u][ks], D, ulong2(0, 0), true);
+                    simdgroup_load(b3, &kTile[sg_n + 24u][ks], D, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc0, a, b0, acc0);
+                    simdgroup_multiply_accumulate(acc1, a, b1, acc1);
+                    simdgroup_multiply_accumulate(acc2, a, b2, acc2);
+                    simdgroup_multiply_accumulate(acc3, a, b3, acc3);
+                }
+                simdgroup_store(acc0, &sBuf[sg_m][sg_n + 0u], BS + 2);
+                simdgroup_store(acc1, &sBuf[sg_m][sg_n + 8u], BS + 2);
+                simdgroup_store(acc2, &sBuf[sg_m][sg_n + 16u], BS + 2);
+                simdgroup_store(acc3, &sBuf[sg_m][sg_n + 24u], BS + 2);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                float wh = (tAbs < T) ? w[((size_t)b * T + tAbs) * H + h] : 0.0f;
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 8; ++j) {
+                    float v = sBuf[myT][myC0 + j];
+                    if (v > 0.0f) tot[j] += wh * v;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (tAbs < T) {
+                size_t outBase = ((size_t)b * T + tAbs) * S + c0 + myC0;
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 8; ++j) {
+                    if (c0 + int(myC0) + j < S) {
+                        scores[outBase + j] = tot[j];
+                    }
+                }
+            }
+            """,
+        header: compressorTiledHeader)
+
+    /// Exact 3-pass O(S) radix histogram Top-K + recent window index builder.
+    /// Replaces O(S log^2 S) `MLX.argPartition` with streaming L2-resident radix selection (11+11+10 bits),
+    /// directly writing `[B, 1, T, topK + window]` Int32 indices with `-1` padding when `olderCount < topK`.
+    private static let mlaTopKHeader = """
+        #include <metal_atomic>
+        inline uint ernie_float_to_key(float f) {
+            if (isnan(f)) return 0u;
+            if (f == 0.0f) return 0x80000000u;
+            uint u = as_type<uint>(f);
+            uint mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+            return u ^ mask;
+        }
+        """
+
+    private static let mlaTopKSelectKernel = MLXFast.metalKernel(
+        name: "ernie55_mla_topk_select",
+        inputNames: ["scores", "meta"],
+        outputNames: ["indices"],
+        source: """
+            uint t = threadgroup_position_in_grid.y;
+            uint b = threadgroup_position_in_grid.z;
+            uint tid = thread_position_in_threadgroup.x;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+
+            int T = scores_shape[2];
+            int S = scores_shape[3];
+            int startQPos = meta[0];
+            int K = meta[1];
+            int W = meta[2];
+            int qPos = startQPos + int(t);
+            int M = K + W;
+
+            device int* outRow = indices + ((size_t)b * T + t) * M;
+            for (int w = int(tid); w < W; w += TG) {
+                int pos = qPos - (W - 1) + w;
+                outRow[K + w] = (pos >= 0 && pos < S) ? pos : -1;
+            }
+
+            int N = min(S, max(0, qPos - W + 1));
+            if (N <= K) {
+                for (int i = int(tid); i < K; i += TG) {
+                    outRow[i] = (i < N) ? i : -1;
+                }
+                return;
+            }
+
+            const device float* row = scores + ((size_t)b * T + t) * S;
+            threadgroup atomic_uint hist[2048];
+            threadgroup uint sh_bin;
+            threadgroup uint sh_above;
+            threadgroup uint sh_count;
+            threadgroup atomic_uint sh_out_pos;
+            threadgroup atomic_uint sh_tie_pos;
+            if (tid == 0u) {
+                sh_bin = 0u;
+                sh_above = 0u;
+                sh_count = 0u;
+            }
+
+            // Pass 1: upper 11 bits (2048 buckets).
+            for (uint i = tid; i < 2048u; i += TG) {
+                atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int c = int(tid); c < N; c += TG) {
+                uint bin = ernie_float_to_key(row[c]) >> 21u;
+                atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint remK = uint(K);
+            if (sg == 0u) {
+                uint chunkSum = 0u;
+                int hi = 2047 - int(lane) * 64;
+                for (int k = 0; k < 64; ++k) {
+                    chunkSum += atomic_load_explicit(&hist[hi - k], memory_order_relaxed);
+                }
+                uint excl = simd_prefix_exclusive_sum(chunkSum);
+                if (excl < remK && excl + chunkSum >= remK) {
+                    uint acc = excl;
+                    for (int k = 0; k < 64; ++k) {
+                        uint bIdx = uint(hi - k);
+                        uint cnt = atomic_load_explicit(&hist[bIdx], memory_order_relaxed);
+                        if (acc + cnt >= remK) {
+                            sh_bin = bIdx;
+                            sh_above = acc;
+                            sh_count = cnt;
+                            break;
+                        }
+                        acc += cnt;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint b1 = sh_bin;
+            uint above1 = sh_above;
+            uint cnt1 = sh_count;
+            uint thresh = 0u;
+            uint tieBudget = 0u;
+            bool done = false;
+
+            if (above1 + cnt1 == remK) {
+                thresh = (b1 << 21u) - 1u;
+                tieBudget = 0u;
+                done = true;
+            }
+
+            // Pass 2: middle 11 bits (2048 buckets) for keys matching b1.
+            uint b2 = 0u;
+            if (!done) {
+                remK -= above1;
+                for (uint i = tid; i < 2048u; i += TG) {
+                    atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int c = int(tid); c < N; c += TG) {
+                    uint key = ernie_float_to_key(row[c]);
+                    if ((key >> 21u) == b1) {
+                        atomic_fetch_add_explicit(&hist[(key >> 10u) & 0x7FFu], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (sg == 0u) {
+                    uint chunkSum = 0u;
+                    int hi = 2047 - int(lane) * 64;
+                    for (int k = 0; k < 64; ++k) {
+                        chunkSum += atomic_load_explicit(&hist[hi - k], memory_order_relaxed);
+                    }
+                    uint excl = simd_prefix_exclusive_sum(chunkSum);
+                    if (excl < remK && excl + chunkSum >= remK) {
+                        uint acc = excl;
+                        for (int k = 0; k < 64; ++k) {
+                            uint bIdx = uint(hi - k);
+                            uint cnt = atomic_load_explicit(&hist[bIdx], memory_order_relaxed);
+                            if (acc + cnt >= remK) {
+                                sh_bin = bIdx;
+                                sh_above = acc;
+                                sh_count = cnt;
+                                break;
+                            }
+                            acc += cnt;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                b2 = sh_bin;
+                uint above2 = sh_above;
+                uint cnt2 = sh_count;
+                uint p22 = (b1 << 21u) | (b2 << 10u);
+                if (above2 + cnt2 == remK) {
+                    thresh = p22 - 1u;
+                    tieBudget = 0u;
+                    done = true;
+                } else {
+                    remK -= above2;
+                    // Pass 3: lower 10 bits (1024 buckets) for keys matching (b1, b2).
+                    for (uint i = tid; i < 1024u; i += TG) {
+                        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    uint target22 = p22 >> 10u;
+                    for (int c = int(tid); c < N; c += TG) {
+                        uint key = ernie_float_to_key(row[c]);
+                        if ((key >> 10u) == target22) {
+                            atomic_fetch_add_explicit(&hist[key & 0x3FFu], 1u, memory_order_relaxed);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (sg == 0u) {
+                        uint chunkSum = 0u;
+                        int hi = 1023 - int(lane) * 32;
+                        for (int k = 0; k < 32; ++k) {
+                            chunkSum += atomic_load_explicit(&hist[hi - k], memory_order_relaxed);
+                        }
+                        uint excl = simd_prefix_exclusive_sum(chunkSum);
+                        if (excl < remK && excl + chunkSum >= remK) {
+                            uint acc = excl;
+                            for (int k = 0; k < 32; ++k) {
+                                uint bIdx = uint(hi - k);
+                                uint cnt = atomic_load_explicit(&hist[bIdx], memory_order_relaxed);
+                                if (acc + cnt >= remK) {
+                                    sh_bin = bIdx;
+                                    sh_above = acc;
+                                    break;
+                                }
+                                acc += cnt;
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    thresh = p22 | sh_bin;
+                    tieBudget = remK - sh_above;
+                }
+            }
+
+            // Pass 4: Exact gather of top-K indices into outRow[0..<K].
+            if (tid == 0u) {
+                atomic_store_explicit(&sh_out_pos, 0u, memory_order_relaxed);
+                atomic_store_explicit(&sh_tie_pos, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int c = int(tid); c < N; c += TG) {
+                uint key = ernie_float_to_key(row[c]);
+                if (key > thresh) {
+                    uint pos = atomic_fetch_add_explicit(&sh_out_pos, 1u, memory_order_relaxed);
+                    if (pos < uint(K)) outRow[pos] = c;
+                } else if (tieBudget > 0u && key == thresh) {
+                    uint tp = atomic_fetch_add_explicit(&sh_tie_pos, 1u, memory_order_relaxed);
+                    if (tp < tieBudget) {
+                        uint pos = atomic_fetch_add_explicit(&sh_out_pos, 1u, memory_order_relaxed);
+                        if (pos < uint(K)) outRow[pos] = c;
+                    }
+                }
+            }
+            """,
+        header: mlaTopKHeader)
+
+    /// Hardware-MMA (`simdgroup_bfloat8x8`) sparse absorbed MLA prefill / DSpark verify kernel.
+    /// Each 256-thread TG owns 16 query heads (2 groups of 8 heads x 4 D-quarters) for one token `t`,
+    /// gathering BK=16 shared latent KV/KPos rows into threadgroup memory and executing both Q@K^T
+    /// and P@V on Apple Silicon matrix units with tile-wise online softmax (16x fewer exp rescalings).
+    private static let sparseMLAPrefillMMAKernel = MLXFast.metalKernel(
+        name: "ernie55_sparse_mla_prefill_mma",
+        inputNames: ["qAbsT", "qPosT", "kv", "kPos", "indices", "sinks", "scaleArr"],
+        outputNames: ["out"],
+        source: """
+            constexpr int BK = 16;
+            constexpr int D_PER_SG = LATENT / 4;
+            constexpr int D_TILES = D_PER_SG / 8;
+            uint hg = threadgroup_position_in_grid.x;
+            uint t = threadgroup_position_in_grid.y;
+            uint b = threadgroup_position_in_grid.z;
+            uint tid = thread_position_in_threadgroup.x;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint sg_h = sg / 4u;
+            uint sg_d = sg % 4u;
+
+            int NQ = qAbsT_shape[2];
+            int T = qAbsT_shape[1];
+            int S = kv_shape[2];
+            int M = indices_shape[3];
+            float sc = scaleArr[0];
+            int hGroup0 = int(hg) * 16;
+            int h0 = hGroup0 + int(sg_h) * 8;
+            int d0 = int(sg_d) * D_PER_SG;
+
+            threadgroup bfloat16_t kvTile[BK][LATENT];
+            threadgroup bfloat16_t kpTile[BK][ROPE];
+            threadgroup int idxTile[BK];
+            threadgroup float sPart[2][4][8][BK];
+            threadgroup bfloat16_t pTile[16][BK];
+            threadgroup float diagMat[2][8][8];
+            threadgroup float mState[16];
+            threadgroup float lState[16];
+
+            if (tid < 16u) {
+                mState[tid] = float(sinks[hGroup0 + int(tid)]);
+                lState[tid] = 1.0f;
+            }
+            for (uint i = tid; i < 128u; i += 256u) {
+                diagMat[i / 64u][(i % 64u) / 8u][i % 8u] = 0.0f;
+            }
+
+            simdgroup_float8x8 accO[D_TILES];
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < D_TILES; ++j) accO[j] = simdgroup_float8x8(0.0f);
+
+            size_t qAbsTokenBase = ((size_t)b * T + t) * NQ * LATENT + (size_t)h0 * LATENT + d0;
+            size_t qPosTokenBase = ((size_t)b * T + t) * NQ * ROPE + (size_t)h0 * ROPE;
+            size_t idxBase = ((size_t)b * T + t) * M;
+            size_t kvBatchBase = (size_t)b * S * LATENT;
+            size_t kpBatchBase = (size_t)b * S * ROPE;
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int mBase = 0; mBase < M; mBase += BK) {
+                int tileLen = min(BK, M - mBase);
+                if (int(tid) < tileLen) {
+                    idxTile[tid] = indices[idxBase + mBase + tid];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int i = int(tid); i < tileLen * (LATENT / 4); i += 256) {
+                    int kk = i / (LATENT / 4);
+                    int d4 = (i % (LATENT / 4)) * 4;
+                    int kIdx = idxTile[kk];
+                    vec<bfloat16_t, 4> v = (kIdx >= 0 && kIdx < S)
+                        ? *(const device vec<bfloat16_t, 4>*)(kv + kvBatchBase + (size_t)kIdx * LATENT + d4)
+                        : vec<bfloat16_t, 4>(bfloat16_t(0.f));
+                    *(threadgroup vec<bfloat16_t, 4>*)(&kvTile[kk][d4]) = v;
+                }
+                for (int i = int(tid); i < tileLen * (ROPE / 4); i += 256) {
+                    int kk = i / (ROPE / 4);
+                    int r4 = (i % (ROPE / 4)) * 4;
+                    int kIdx = idxTile[kk];
+                    vec<bfloat16_t, 4> v = (kIdx >= 0 && kIdx < S)
+                        ? *(const device vec<bfloat16_t, 4>*)(kPos + kpBatchBase + (size_t)kIdx * ROPE + r4)
+                        : vec<bfloat16_t, 4>(bfloat16_t(0.f));
+                    *(threadgroup vec<bfloat16_t, 4>*)(&kpTile[kk][r4]) = v;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 accS0(0.0f), accS1(0.0f);
+                for (int ks = 0; ks < D_PER_SG; ks += 8) {
+                    simdgroup_bfloat8x8 qa, k0, k1;
+                    simdgroup_load(qa, qAbsT + qAbsTokenBase + ks, LATENT);
+                    simdgroup_load(k0, &kvTile[0][d0 + ks], LATENT, ulong2(0, 0), true);
+                    simdgroup_load(k1, &kvTile[8][d0 + ks], LATENT, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(accS0, qa, k0, accS0);
+                    simdgroup_multiply_accumulate(accS1, qa, k1, accS1);
+                }
+                if (sg_d == 0u) {
+                    for (int rs = 0; rs < ROPE; rs += 8) {
+                        simdgroup_bfloat8x8 qp, kp0, kp1;
+                        simdgroup_load(qp, qPosT + qPosTokenBase + rs, ROPE);
+                        simdgroup_load(kp0, &kpTile[0][rs], ROPE, ulong2(0, 0), true);
+                        simdgroup_load(kp1, &kpTile[8][rs], ROPE, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(accS0, qp, kp0, accS0);
+                        simdgroup_multiply_accumulate(accS1, qp, kp1, accS1);
+                    }
+                }
+                simdgroup_store(accS0, &sPart[sg_h][sg_d][0][0], BK);
+                simdgroup_store(accS1, &sPart[sg_h][sg_d][0][8], BK);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid < 16u) {
+                    uint gh = tid / 8u;
+                    uint rh = tid % 8u;
+                    float mOld = mState[tid];
+                    float mNew = mOld;
+                    float scRow[BK];
+                    for (int kk = 0; kk < BK; ++kk) {
+                        int kIdx = (kk < tileLen) ? idxTile[kk] : -1;
+                        if (kIdx >= 0 && kIdx < S) {
+                            float s = (sPart[gh][0][rh][kk] + sPart[gh][1][rh][kk]
+                                     + sPart[gh][2][rh][kk] + sPart[gh][3][rh][kk]) * sc;
+                            scRow[kk] = s;
+                            mNew = max(mNew, s);
+                        } else {
+                            scRow[kk] = -INFINITY;
+                        }
+                    }
+                    float alpha = exp(mOld - mNew);
+                    float lNew = lState[tid] * alpha;
+                    for (int kk = 0; kk < BK; ++kk) {
+                        float p = (scRow[kk] > -1e30f) ? exp(scRow[kk] - mNew) : 0.0f;
+                        lNew += p;
+                        pTile[tid][kk] = bfloat16_t(p);
+                    }
+                    mState[tid] = mNew;
+                    lState[tid] = lNew;
+                    diagMat[gh][rh][rh] = alpha;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 dA;
+                simdgroup_load(dA, &diagMat[sg_h][0][0], 8);
+                simdgroup_bfloat8x8 p0, p1;
+                simdgroup_load(p0, &pTile[sg_h * 8u][0], BK);
+                simdgroup_load(p1, &pTile[sg_h * 8u][8], BK);
+
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < D_TILES; ++j) {
+                    simdgroup_multiply(accO[j], dA, accO[j]);
+                    simdgroup_bfloat8x8 v0, v1;
+                    simdgroup_load(v0, &kvTile[0][d0 + j * 8], LATENT);
+                    simdgroup_load(v1, &kvTile[8][d0 + j * 8], LATENT);
+                    simdgroup_multiply_accumulate(accO[j], p0, v0, accO[j]);
+                    simdgroup_multiply_accumulate(accO[j], p1, v1, accO[j]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (tid < 16u) {
+                diagMat[tid / 8u][tid % 8u][tid % 8u] = 1.0f / lState[tid];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 dInv;
+            simdgroup_load(dInv, &diagMat[sg_h][0][0], 8);
+            // Reuse sPart[2][4][8][16] (16 floats wide per row) to stage two 8x8 output tiles at a time.
+            for (int j = 0; j < D_TILES; j += 2) {
+                simdgroup_multiply(accO[j], dInv, accO[j]);
+                simdgroup_store(accO[j], &sPart[sg_h][sg_d][0][0], BK);
+                if (j + 1 < D_TILES) {
+                    simdgroup_multiply(accO[j + 1], dInv, accO[j + 1]);
+                    simdgroup_store(accO[j + 1], &sPart[sg_h][sg_d][0][8], BK);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint lane = thread_index_in_simdgroup;
+                int cols = (j + 1 < D_TILES) ? 16 : 8;
+                for (int idx = int(lane); idx < 8 * cols; idx += 32) {
+                    int rh = idx / cols;
+                    int dc = idx % cols;
+                    size_t oOff = (((size_t)b * NQ + (h0 + rh)) * T + t) * LATENT + d0 + j * 8 + dc;
+                    out[oOff] = bfloat16_t(sPart[sg_h][sg_d][rh][dc]);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        header: compressorTiledHeader)
+
+    /// Hardware-MMA (`simdgroup_bfloat8x8`) fused HCA prefill attention for all 37 HCA layers.
+    /// Eliminates O(L*S) head_dim=512 score-matrix materialization (151 GB/chunk at 300K) and all
+    /// `concatenated([kvSub, pooled])` copies by streaming local window + visible pooled KV directly
+    /// through L2 cache with K==V shared in one 16 KB tile.
+    private static let hcaPrefillMMAKernel = MLXFast.metalKernel(
+        name: "ernie55_hca_prefill_mma",
+        inputNames: ["qT", "localKV", "pooled", "sinks", "meta", "scaleArr"],
+        outputNames: ["out"],
+        source: """
+            constexpr int BK = 16;
+            constexpr int D_PER_SG = HEAD_DIM / 4;
+            constexpr int D_TILES = D_PER_SG / 8;
+            uint hg = threadgroup_position_in_grid.x;
+            uint t = threadgroup_position_in_grid.y;
+            uint b = threadgroup_position_in_grid.z;
+            uint tid = thread_position_in_threadgroup.x;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint sg_h = sg / 4u;
+            uint sg_d = sg % 4u;
+
+            int NQ = qT_shape[2];
+            int T = qT_shape[1];
+            int L_LOC = localKV_shape[2];
+            int S_POOL = pooled_shape[1];
+            int offset = meta[0];
+            int priorLocal = meta[1];
+            int window = meta[2];
+            int ratio = meta[3];
+            float sc = scaleArr[0];
+
+            int qPos = offset + int(t);
+            int kLo = max(0, priorLocal + int(t) - (window - 1));
+            int kHi = min(L_LOC, priorLocal + int(t) + 1);
+            int nLocal = max(0, kHi - kLo);
+            int nPool = min(S_POOL, (qPos + 1) / ratio);
+            int totalK = nLocal + nPool;
+
+            int hGroup0 = int(hg) * 16;
+            int h0 = hGroup0 + int(sg_h) * 8;
+            int d0 = int(sg_d) * D_PER_SG;
+
+            threadgroup bfloat16_t kvTile[BK][HEAD_DIM];
+            threadgroup float sPart[2][4][8][BK];
+            threadgroup bfloat16_t pTile[16][BK];
+            threadgroup float diagMat[2][8][8];
+            threadgroup float mState[16];
+            threadgroup float lState[16];
+
+            if (tid < 16u) {
+                mState[tid] = float(sinks[hGroup0 + int(tid)]);
+                lState[tid] = 1.0f;
+            }
+            for (uint i = tid; i < 128u; i += 256u) {
+                diagMat[i / 64u][(i % 64u) / 8u][i % 8u] = 0.0f;
+            }
+
+            simdgroup_float8x8 accO[D_TILES];
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < D_TILES; ++j) accO[j] = simdgroup_float8x8(0.0f);
+
+            size_t qTokenBase = ((size_t)b * T + t) * NQ * HEAD_DIM + (size_t)h0 * HEAD_DIM + d0;
+            size_t locBatchBase = (size_t)b * L_LOC * HEAD_DIM;
+            size_t poolBatchBase = (size_t)b * S_POOL * HEAD_DIM;
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int kBase = 0; kBase < totalK; kBase += BK) {
+                int tileLen = min(BK, totalK - kBase);
+                for (int i = int(tid); i < tileLen * (HEAD_DIM / 4); i += 256) {
+                    int kk = i / (HEAD_DIM / 4);
+                    int d4 = (i % (HEAD_DIM / 4)) * 4;
+                    int idx = kBase + kk;
+                    const device bfloat16_t* srcPtr = (idx < nLocal)
+                        ? (localKV + locBatchBase + (size_t)(kLo + idx) * HEAD_DIM + d4)
+                        : (pooled + poolBatchBase + (size_t)(idx - nLocal) * HEAD_DIM + d4);
+                    *(threadgroup vec<bfloat16_t, 4>*)(&kvTile[kk][d4]) =
+                        *(const device vec<bfloat16_t, 4>*)(srcPtr);
+                }
+                if (tileLen < BK) {
+                    for (int i = int(tid); i < (BK - tileLen) * (HEAD_DIM / 4); i += 256) {
+                        int kk = tileLen + i / (HEAD_DIM / 4);
+                        int d4 = (i % (HEAD_DIM / 4)) * 4;
+                        *(threadgroup vec<bfloat16_t, 4>*)(&kvTile[kk][d4]) =
+                            vec<bfloat16_t, 4>(bfloat16_t(0.f));
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 accS0(0.0f), accS1(0.0f);
+                for (int ks = 0; ks < D_PER_SG; ks += 8) {
+                    simdgroup_bfloat8x8 qa, k0, k1;
+                    simdgroup_load(qa, qT + qTokenBase + ks, HEAD_DIM);
+                    simdgroup_load(k0, &kvTile[0][d0 + ks], HEAD_DIM, ulong2(0, 0), true);
+                    simdgroup_load(k1, &kvTile[8][d0 + ks], HEAD_DIM, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(accS0, qa, k0, accS0);
+                    simdgroup_multiply_accumulate(accS1, qa, k1, accS1);
+                }
+                simdgroup_store(accS0, &sPart[sg_h][sg_d][0][0], BK);
+                simdgroup_store(accS1, &sPart[sg_h][sg_d][0][8], BK);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid < 16u) {
+                    uint gh = tid / 8u;
+                    uint rh = tid % 8u;
+                    float mOld = mState[tid];
+                    float mNew = mOld;
+                    float scRow[BK];
+                    for (int kk = 0; kk < BK; ++kk) {
+                        if (kk < tileLen) {
+                            float s = (sPart[gh][0][rh][kk] + sPart[gh][1][rh][kk]
+                                     + sPart[gh][2][rh][kk] + sPart[gh][3][rh][kk]) * sc;
+                            scRow[kk] = s;
+                            mNew = max(mNew, s);
+                        } else {
+                            scRow[kk] = -INFINITY;
+                        }
+                    }
+                    float alpha = exp(mOld - mNew);
+                    float lNew = lState[tid] * alpha;
+                    for (int kk = 0; kk < BK; ++kk) {
+                        float p = (kk < tileLen) ? exp(scRow[kk] - mNew) : 0.0f;
+                        lNew += p;
+                        pTile[tid][kk] = bfloat16_t(p);
+                    }
+                    mState[tid] = mNew;
+                    lState[tid] = lNew;
+                    diagMat[gh][rh][rh] = alpha;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 dA;
+                simdgroup_load(dA, &diagMat[sg_h][0][0], 8);
+                simdgroup_bfloat8x8 p0, p1;
+                simdgroup_load(p0, &pTile[sg_h * 8u][0], BK);
+                simdgroup_load(p1, &pTile[sg_h * 8u][8], BK);
+
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < D_TILES; ++j) {
+                    simdgroup_multiply(accO[j], dA, accO[j]);
+                    simdgroup_bfloat8x8 v0, v1;
+                    simdgroup_load(v0, &kvTile[0][d0 + j * 8], HEAD_DIM);
+                    simdgroup_load(v1, &kvTile[8][d0 + j * 8], HEAD_DIM);
+                    simdgroup_multiply_accumulate(accO[j], p0, v0, accO[j]);
+                    simdgroup_multiply_accumulate(accO[j], p1, v1, accO[j]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (tid < 16u) {
+                diagMat[tid / 8u][tid % 8u][tid % 8u] = 1.0f / lState[tid];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 dInv;
+            simdgroup_load(dInv, &diagMat[sg_h][0][0], 8);
+            for (int j = 0; j < D_TILES; j += 2) {
+                simdgroup_multiply(accO[j], dInv, accO[j]);
+                simdgroup_store(accO[j], &sPart[sg_h][sg_d][0][0], BK);
+                if (j + 1 < D_TILES) {
+                    simdgroup_multiply(accO[j + 1], dInv, accO[j + 1]);
+                    simdgroup_store(accO[j + 1], &sPart[sg_h][sg_d][0][8], BK);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint lane = thread_index_in_simdgroup;
+                int cols = (j + 1 < D_TILES) ? 16 : 8;
+                for (int idx = int(lane); idx < 8 * cols; idx += 32) {
+                    int rh = idx / cols;
+                    int dc = idx % cols;
+                    size_t oOff = (((size_t)b * NQ + (h0 + rh)) * T + t) * HEAD_DIM + d0 + j * 8 + dc;
+                    out[oOff] = bfloat16_t(sPart[sg_h][sg_d][rh][dc]);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        header: compressorTiledHeader)
+
+    /// Scalar fallback for non-MMA head counts/shapes.
+    private static let sparseMLAPrefillKernel = MLXFast.metalKernel(
+        name: "ernie55_sparse_mla_prefill",
+        inputNames: ["qAbs", "qPos", "kv", "kPos", "indices", "sinks", "scaleArr"],
+        outputNames: ["out"],
+        source: """
+            constexpr int EL = LATENT / 32;
+            constexpr int RL = ROPE / 32;
+            constexpr int BK = 4;
+            constexpr uint TG_THREADS = 32 * HEADS_PER_TG;
+            uint hg = threadgroup_position_in_grid.x;
+            uint t = threadgroup_position_in_grid.y;
+            uint b = threadgroup_position_in_grid.z;
+            uint tid = thread_position_in_threadgroup.x;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+            int NQ = qAbs_shape[1];
+            int T = qAbs_shape[2];
+            int S = kv_shape[2];
+            int M = indices_shape[3];
+            float sc = scaleArr[0];
+            int h = int(hg * HEADS_PER_TG + sg);
+
+            float qa[EL];
+            float qp[RL];
+            float acc[EL];
+            size_t qAbsBase = (((size_t)b * NQ + h) * T + t) * LATENT;
+            size_t qPosBase = (((size_t)b * NQ + h) * T + t) * ROPE;
+            for (int e = 0; e < EL; ++e) {
+                qa[e] = float(qAbs[qAbsBase + lane + 32 * e]) * sc;
+                acc[e] = 0.f;
+            }
+            for (int r = 0; r < RL; ++r) {
+                qp[r] = float(qPos[qPosBase + lane + 32 * r]) * sc;
+            }
+            float m = float(sinks[h]);
+            float l = 1.0f;
+
+            threadgroup bfloat16_t kvTile[BK][LATENT];
+            threadgroup bfloat16_t kpTile[BK][ROPE];
+            threadgroup int idxTile[BK];
+            size_t idxBase = ((size_t)b * T + t) * M;
+            size_t kvBatchBase = (size_t)b * S * LATENT;
+            size_t kpBatchBase = (size_t)b * S * ROPE;
+
+            for (int mBase = 0; mBase < M; mBase += BK) {
+                int tileLen = min(BK, M - mBase);
+                if (int(tid) < tileLen) {
+                    idxTile[tid] = indices[idxBase + mBase + tid];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int i = int(tid); i < tileLen * LATENT; i += int(TG_THREADS)) {
+                    int kk = i / LATENT;
+                    int d = i % LATENT;
+                    int kIdx = idxTile[kk];
+                    kvTile[kk][d] = (kIdx >= 0 && kIdx < S)
+                        ? kv[kvBatchBase + (size_t)kIdx * LATENT + d] : bfloat16_t(0.f);
+                }
+                for (int i = int(tid); i < tileLen * ROPE; i += int(TG_THREADS)) {
+                    int kk = i / ROPE;
+                    int d = i % ROPE;
+                    int kIdx = idxTile[kk];
+                    kpTile[kk][d] = (kIdx >= 0 && kIdx < S)
+                        ? kPos[kpBatchBase + (size_t)kIdx * ROPE + d] : bfloat16_t(0.f);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int kk = 0; kk < tileLen; ++kk) {
+                    int kIdx = idxTile[kk];
+                    if (kIdx < 0 || kIdx >= S) continue;
+                    float dot = 0.f;
+                    for (int e = 0; e < EL; ++e) {
+                        dot += qa[e] * float(kvTile[kk][lane + 32 * e]);
+                    }
+                    for (int r = 0; r < RL; ++r) {
+                        dot += qp[r] * float(kpTile[kk][lane + 32 * r]);
+                    }
+                    float score = simd_sum(dot);
+                    float mNew = max(m, score);
+                    float alpha = exp(m - mNew);
+                    float p = exp(score - mNew);
+                    l = l * alpha + p;
+                    for (int e = 0; e < EL; ++e) {
+                        acc[e] = acc[e] * alpha + p * float(kvTile[kk][lane + 32 * e]);
+                    }
+                    m = mNew;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            float invL = 1.0f / l;
+            for (int e = 0; e < EL; ++e) {
+                out[qAbsBase + lane + 32 * e] = bfloat16_t(acc[e] * invL);
+            }
+            """)
+    /// Split-K Stage 1 hardware-MMA HCA decode & DSpark verify attention (T = 1...16).
+    /// Streams local window + visible pooled KV directly with ZERO KV concat and ZERO boolean mask,
+    /// splitting `totalK` across `NSPLITS` threadgroups so T=1..16 saturates all GPU cores at 65K-300K+.
+    private static let hcaSplitKStage1Kernel = MLXFast.metalKernel(
+        name: "ernie55_hca_splitk_s1",
+        inputNames: ["qT", "localKV", "pooled", "meta", "scaleArr"],
+        outputNames: ["oPart", "mPart", "lPart"],
+        source: """
+            constexpr int BK = 16;
+            constexpr int D_PER_SG = HEAD_DIM / 4;
+            constexpr int D_TILES = D_PER_SG / 8;
+            uint hg = threadgroup_position_in_grid.x;
+            uint splitIdx = threadgroup_position_in_grid.y;
+            uint t = threadgroup_position_in_grid.z;
+            uint tid = thread_position_in_threadgroup.x;
+            uint sg = simdgroup_index_in_threadgroup;
+            uint sg_h = sg / 4u;
+            uint sg_d = sg % 4u;
+
+            int NQ = qT_shape[2];
+            int T = qT_shape[1];
+            int L_LOC = localKV_shape[2];
+            int S_POOL = pooled_shape[1];
+            int offset = meta[0];
+            int priorLocal = meta[1];
+            int window = meta[2];
+            int ratio = meta[3];
+            int nSplits = meta[4];
+            float sc = scaleArr[0];
+
+            int qPos = offset + int(t);
+            int kLo = max(0, priorLocal + int(t) - (window - 1));
+            int kHi = min(L_LOC, priorLocal + int(t) + 1);
+            int nLocal = max(0, kHi - kLo);
+            int nPool = min(S_POOL, (qPos + 1) / ratio);
+            int totalK = nLocal + nPool;
+
+            int chunkK = ((totalK + nSplits - 1) / nSplits + BK - 1) / BK * BK;
+            int kStart = int(splitIdx) * chunkK;
+            int kEnd = min(totalK, kStart + chunkK);
+
+            int hGroup0 = int(hg) * 16;
+            int h0 = hGroup0 + int(sg_h) * 8;
+            int d0 = int(sg_d) * D_PER_SG;
+
+            if (kStart >= kEnd) {
+                if (tid < 16u) {
+                    size_t mlOff = ((size_t)(hGroup0 + int(tid)) * T + t) * nSplits + splitIdx;
+                    mPart[mlOff] = -INFINITY;
+                    lPart[mlOff] = 0.0f;
+                }
+                for (int idx = int(tid); idx < 16 * HEAD_DIM; idx += 256) {
+                    int rh = idx / HEAD_DIM;
+                    int dc = idx % HEAD_DIM;
+                    size_t oOff = (((size_t)(hGroup0 + rh) * T + t) * nSplits + splitIdx) * HEAD_DIM + dc;
+                    oPart[oOff] = 0.0f;
+                }
+                return;
+            }
+
+            threadgroup bfloat16_t kvTile[BK][HEAD_DIM];
+            threadgroup float sPart[2][4][8][BK];
+            threadgroup bfloat16_t pTile[16][BK];
+            threadgroup float diagMat[2][8][8];
+            threadgroup float mState[16];
+            threadgroup float lState[16];
+
+            if (tid < 16u) {
+                mState[tid] = -INFINITY;
+                lState[tid] = 0.0f;
+            }
+            for (uint i = tid; i < 128u; i += 256u) {
+                diagMat[i / 64u][(i % 64u) / 8u][i % 8u] = 0.0f;
+            }
+
+            simdgroup_float8x8 accO[D_TILES];
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < D_TILES; ++j) accO[j] = simdgroup_float8x8(0.0f);
+
+            size_t qTokenBase = (size_t)t * NQ * HEAD_DIM + (size_t)h0 * HEAD_DIM + d0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int kBase = kStart; kBase < kEnd; kBase += BK) {
+                int tileLen = min(BK, kEnd - kBase);
+                for (int i = int(tid); i < tileLen * (HEAD_DIM / 4); i += 256) {
+                    int kk = i / (HEAD_DIM / 4);
+                    int d4 = (i % (HEAD_DIM / 4)) * 4;
+                    int idx = kBase + kk;
+                    const device bfloat16_t* srcPtr = (idx < nLocal)
+                        ? (localKV + (size_t)(kLo + idx) * HEAD_DIM + d4)
+                        : (pooled + (size_t)(idx - nLocal) * HEAD_DIM + d4);
+                    *(threadgroup vec<bfloat16_t, 4>*)(&kvTile[kk][d4]) =
+                        *(const device vec<bfloat16_t, 4>*)(srcPtr);
+                }
+                if (tileLen < BK) {
+                    for (int i = int(tid); i < (BK - tileLen) * (HEAD_DIM / 4); i += 256) {
+                        int kk = tileLen + i / (HEAD_DIM / 4);
+                        int d4 = (i % (HEAD_DIM / 4)) * 4;
+                        *(threadgroup vec<bfloat16_t, 4>*)(&kvTile[kk][d4]) =
+                            vec<bfloat16_t, 4>(bfloat16_t(0.f));
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 accS0(0.0f), accS1(0.0f);
+                for (int ks = 0; ks < D_PER_SG; ks += 8) {
+                    simdgroup_bfloat8x8 qa, k0, k1;
+                    simdgroup_load(qa, qT + qTokenBase + ks, HEAD_DIM);
+                    simdgroup_load(k0, &kvTile[0][d0 + ks], HEAD_DIM, ulong2(0, 0), true);
+                    simdgroup_load(k1, &kvTile[8][d0 + ks], HEAD_DIM, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(accS0, qa, k0, accS0);
+                    simdgroup_multiply_accumulate(accS1, qa, k1, accS1);
+                }
+                simdgroup_store(accS0, &sPart[sg_h][sg_d][0][0], BK);
+                simdgroup_store(accS1, &sPart[sg_h][sg_d][0][8], BK);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid < 16u) {
+                    uint gh = tid / 8u;
+                    uint rh = tid % 8u;
+                    float mOld = mState[tid];
+                    float lOld = lState[tid];
+                    float mNew = mOld;
+                    float scRow[BK];
+                    for (int kk = 0; kk < BK; ++kk) {
+                        if (kk < tileLen) {
+                            float s = (sPart[gh][0][rh][kk] + sPart[gh][1][rh][kk]
+                                     + sPart[gh][2][rh][kk] + sPart[gh][3][rh][kk]) * sc;
+                            scRow[kk] = s;
+                            mNew = max(mNew, s);
+                        } else {
+                            scRow[kk] = -INFINITY;
+                        }
+                    }
+                    float alpha = (lOld > 0.0f) ? exp(mOld - mNew) : 0.0f;
+                    float lNew = lOld * alpha;
+                    for (int kk = 0; kk < BK; ++kk) {
+                        float p = (kk < tileLen) ? exp(scRow[kk] - mNew) : 0.0f;
+                        lNew += p;
+                        pTile[tid][kk] = bfloat16_t(p);
+                    }
+                    mState[tid] = mNew;
+                    lState[tid] = lNew;
+                    diagMat[gh][rh][rh] = alpha;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 dA;
+                simdgroup_load(dA, &diagMat[sg_h][0][0], 8);
+                simdgroup_bfloat8x8 p0, p1;
+                simdgroup_load(p0, &pTile[sg_h * 8u][0], BK);
+                simdgroup_load(p1, &pTile[sg_h * 8u][8], BK);
+
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < D_TILES; ++j) {
+                    simdgroup_multiply(accO[j], dA, accO[j]);
+                    simdgroup_bfloat8x8 v0, v1;
+                    simdgroup_load(v0, &kvTile[0][d0 + j * 8], HEAD_DIM);
+                    simdgroup_load(v1, &kvTile[8][d0 + j * 8], HEAD_DIM);
+                    simdgroup_multiply_accumulate(accO[j], p0, v0, accO[j]);
+                    simdgroup_multiply_accumulate(accO[j], p1, v1, accO[j]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (tid < 16u) {
+                size_t mlOff = ((size_t)(hGroup0 + int(tid)) * T + t) * nSplits + splitIdx;
+                mPart[mlOff] = mState[tid];
+                lPart[mlOff] = lState[tid];
+            }
+            for (int j = 0; j < D_TILES; j += 2) {
+                simdgroup_store(accO[j], &sPart[sg_h][sg_d][0][0], BK);
+                if (j + 1 < D_TILES) {
+                    simdgroup_store(accO[j + 1], &sPart[sg_h][sg_d][0][8], BK);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint lane = thread_index_in_simdgroup;
+                int cols = (j + 1 < D_TILES) ? 16 : 8;
+                for (int idx = int(lane); idx < 8 * cols; idx += 32) {
+                    int rh = idx / cols;
+                    int dc = idx % cols;
+                    size_t oOff = (((size_t)(h0 + rh) * T + t) * nSplits + splitIdx) * HEAD_DIM + d0 + j * 8 + dc;
+                    oPart[oOff] = sPart[sg_h][sg_d][rh][dc];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        header: compressorTiledHeader)
+
+    /// Split-K Stage 2: reduces all NSPLITS partials + attention sink into final `[1, NQ, T, HEAD_DIM]`.
+    private static let hcaSplitKStage2Kernel = MLXFast.metalKernel(
+        name: "ernie55_hca_splitk_s2",
+        inputNames: ["oPart", "mPart", "lPart", "sinks"],
+        outputNames: ["out"],
+        source: """
+            uint h = threadgroup_position_in_grid.x;
+            uint t = threadgroup_position_in_grid.y;
+            uint tid = thread_position_in_threadgroup.x;
+            int T = mPart_shape[1];
+            int nSplits = mPart_shape[2];
+            int D = oPart_shape[3];
+
+            size_t mlBase = ((size_t)h * T + t) * nSplits;
+            float mMax = float(sinks[h]);
+            for (int s = 0; s < nSplits; ++s) {
+                if (lPart[mlBase + s] > 0.0f) {
+                    mMax = max(mMax, mPart[mlBase + s]);
+                }
+            }
+            float lTotal = exp(float(sinks[h]) - mMax);
+            for (int s = 0; s < nSplits; ++s) {
+                float ls = lPart[mlBase + s];
+                if (ls > 0.0f) {
+                    lTotal += ls * exp(mPart[mlBase + s] - mMax);
+                }
+            }
+            float invL = 1.0f / lTotal;
+            size_t oBase = ((size_t)h * T + t) * D;
+            for (int d = int(tid); d < D; d += 128) {
+                float acc = 0.0f;
+                for (int s = 0; s < nSplits; ++s) {
+                    float ls = lPart[mlBase + s];
+                    if (ls > 0.0f) {
+                        float w = exp(mPart[mlBase + s] - mMax);
+                        acc += oPart[(mlBase + s) * D + d] * w;
+                    }
+                }
+                out[oBase + d] = bfloat16_t(acc * invL);
+            }
+            """)
+    #endif
+
+    static func hcaDecodeVerifyAttention(
+        q: MLXArray, localKV: MLXArray, pooled: MLXArray, sinks: MLXArray,
+        offset: Int, priorLocal: Int, window: Int, ratio: Int, scale: Float
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            ProcessInfo.processInfo.environment["VMLX_ERNIE_HCA_SPLITK"] != "0",
+            q.ndim == 4, localKV.ndim == 4, pooled.ndim == 3,
+            q.dim(0) == 1, localKV.dim(0) == 1, localKV.dim(1) == 1
+        else { return nil }
+        let (NQ, T, headDim) = (q.dim(1), q.dim(2), q.dim(3))
+        guard NQ % 16 == 0, headDim > 0, headDim <= 512, headDim % 32 == 0, (headDim / 4) % 8 == 0,
+            (1 ... 16).contains(T), pooled.dim(1) >= 64
+        else { return nil }
+        let approxTotalK = min(window, localKV.dim(2)) + pooled.dim(1)
+        let nSplits = min(16, max(2, (approxTotalK + 127) / 128))
+        let qT = contiguous(q.transposed(0, 2, 1, 3).asType(.bfloat16))
+        let meta = MLXArray([Int32(offset), Int32(priorLocal), Int32(window), Int32(ratio), Int32(nSplits)])
+        let scaleArr = MLXArray([scale])
+        let s1 = hcaSplitKStage1Kernel(
+            [qT, contiguous(localKV.asType(.bfloat16)), contiguous(pooled.asType(.bfloat16)), meta, scaleArr],
+            template: [("HEAD_DIM", headDim)],
+            grid: ((NQ / 16) * 256, nSplits, T),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[NQ, T, nSplits, headDim], [NQ, T, nSplits], [NQ, T, nSplits]],
+            outputDTypes: [.float32, .float32, .float32])
+        let out = hcaSplitKStage2Kernel(
+            [s1[0], s1[1], s1[2], contiguous(sinks.asType(.bfloat16))],
+            grid: (NQ * 128, T, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[1, NQ, T, headDim]],
+            outputDTypes: [.bfloat16])[0]
+        return out.asType(q.dtype)
+        #else
+        return nil
+        #endif
+    }
+
+    static func mlaIndexScores(
+        q: MLXArray, k: MLXArray, weights: MLXArray, startQPos: Int = 0, window: Int = 0
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            q.ndim == 4, k.ndim == 4, weights.ndim == 3,
+            q.dim(3) == 128, k.dim(1) == 1, k.dim(3) == 128,
+            q.dim(1) > 0, q.dim(1) <= 64
+        else { return nil }
+        let (B, H, T) = (q.dim(0), q.dim(1), q.dim(2))
+        let S = k.dim(2)
+        if B == 1, ProcessInfo.processInfo.environment["VMLX_ERNIE_INDEX_MPP"] != "0" {
+            if T == 1, S >= 128,
+                let mppDec = DeepseekV41MPPIndexScores.decodeIndexScores(
+                    q: q.transposed(0, 2, 1, 3).asType(.bfloat16),
+                    poolKeys: k.reshaped(1, S, 128).asType(.bfloat16),
+                    headW: weights.asType(.float32),
+                    scale: 1.0)
+            {
+                return mppDec.reshaped(1, 1, 1, S)
+            }
+            if T >= 2, S >= 256,
+                let mppPre = DeepseekV41MPPIndexScores.poolIndexScores(
+                    q: q.transposed(0, 2, 1, 3).asType(.bfloat16),
+                    poolKeys: k.reshaped(1, S, 128).asType(.bfloat16),
+                    headW: weights.asType(.float32),
+                    scale: 1.0)
+            {
+                return mppPre.reshaped(1, 1, T, S)
+            }
+        }
+        if T >= 2 {
+            let cBlocks = (S + 63) / 64
+            let tBlocks = (T + 15) / 16
+            let meta = MLXArray([Int32(startQPos), Int32(window)])
+            return mlaIndexScoresMMAKernel(
+                [
+                    contiguous(q.asType(.bfloat16)),
+                    contiguous(k.asType(.bfloat16)),
+                    contiguous(weights.asType(.float32)),
+                    meta,
+                ],
+                template: [("H", H)],
+                grid: (cBlocks * 128, tBlocks, B),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[B, 1, T, S]],
+                outputDTypes: [.float32])[0]
+        }
+        let cBlocks = (S + 63) / 64
+        return mlaIndexScoresKernel(
+            [contiguous(q.asType(.bfloat16)), contiguous(k.asType(.bfloat16)), contiguous(weights.asType(.float32))],
+            template: [("H", H)],
+            grid: (cBlocks * 256, T, B),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[B, 1, T, S]],
+            outputDTypes: [.float32])[0]
+        #else
+        return nil
+        #endif
+    }
+
+    static func mlaTopKSelect(
+        scores: MLXArray, startQPos: Int, topK: Int, window: Int
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            scores.ndim == 4, scores.dim(1) == 1, topK > 0, window >= 0
+        else { return nil }
+        let (B, T) = (scores.dim(0), scores.dim(2))
+        let tg = T <= 16 ? 1024 : 256
+        let meta = MLXArray([Int32(startQPos), Int32(topK), Int32(window)])
+        return mlaTopKSelectKernel(
+            [contiguous(scores.asType(.float32)), meta],
+            template: [("TG", tg)],
+            grid: (tg, T, B),
+            threadGroup: (tg, 1, 1),
+            outputShapes: [[B, 1, T, topK + window]],
+            outputDTypes: [.int32])[0]
+        #else
+        return nil
+        #endif
+    }
+
+    static func sparseMLAPrefill(
+        qAbs: MLXArray, qPos: MLXArray, kv: MLXArray, kPos: MLXArray,
+        indices: MLXArray, sinks: MLXArray, scale: Float
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            qAbs.ndim == 4, qPos.ndim == 4, kv.ndim == 4, kPos.ndim == 4, indices.ndim == 4,
+            kv.dim(1) == 1, kPos.dim(1) == 1
+        else { return nil }
+        let (B, NQ, T, latent) = (qAbs.dim(0), qAbs.dim(1), qAbs.dim(2), qAbs.dim(3))
+        let rope = qPos.dim(3)
+        guard latent > 0, latent <= 512, latent % 32 == 0,
+            rope > 0, rope <= 128, rope % 32 == 0
+        else { return nil }
+        let scaleArr = MLXArray([scale])
+        if NQ % 16 == 0, rope % 8 == 0, (latent / 4) % 8 == 0 {
+            let qAbsT = contiguous(qAbs.transposed(0, 2, 1, 3).asType(.bfloat16))
+            let qPosT = contiguous(qPos.transposed(0, 2, 1, 3).asType(.bfloat16))
+            return sparseMLAPrefillMMAKernel(
+                [
+                    qAbsT, qPosT,
+                    contiguous(kv.asType(.bfloat16)), contiguous(kPos.asType(.bfloat16)),
+                    contiguous(indices.asType(.int32)), contiguous(sinks.asType(.bfloat16)), scaleArr,
+                ],
+                template: [("LATENT", latent), ("ROPE", rope)],
+                grid: ((NQ / 16) * 256, T, B),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[B, NQ, T, latent]],
+                outputDTypes: [.bfloat16])[0].asType(qAbs.dtype)
+        }
+        let headsPerTG = NQ % 8 == 0 ? 8 : (NQ % 4 == 0 ? 4 : 1)
+        let tgThreads = 32 * headsPerTG
+        let headGroups = NQ / headsPerTG
+        return sparseMLAPrefillKernel(
+            [
+                contiguous(qAbs.asType(.bfloat16)), contiguous(qPos.asType(.bfloat16)),
+                contiguous(kv.asType(.bfloat16)), contiguous(kPos.asType(.bfloat16)),
+                contiguous(indices.asType(.int32)), contiguous(sinks.asType(.bfloat16)), scaleArr,
+            ],
+            template: [("LATENT", latent), ("ROPE", rope), ("HEADS_PER_TG", headsPerTG)],
+            grid: (headGroups * tgThreads, T, B),
+            threadGroup: (tgThreads, 1, 1),
+            outputShapes: [[B, NQ, T, latent]],
+            outputDTypes: [.bfloat16])[0].asType(qAbs.dtype)
+        #else
+        return nil
+        #endif
+    }
+
+    static func hcaPrefillAttention(
+        q: MLXArray, localKV: MLXArray, pooled: MLXArray, sinks: MLXArray,
+        offset: Int, priorLocal: Int, window: Int, ratio: Int, scale: Float
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Device.defaultDevice().deviceType == .gpu,
+            q.ndim == 4, localKV.ndim == 4, pooled.ndim == 3,
+            localKV.dim(1) == 1
+        else { return nil }
+        let (B, NQ, T, headDim) = (q.dim(0), q.dim(1), q.dim(2), q.dim(3))
+        guard NQ % 16 == 0, headDim > 0, headDim <= 512, headDim % 32 == 0, (headDim / 4) % 8 == 0,
+            T > 0
+        else { return nil }
+        let qT = contiguous(q.transposed(0, 2, 1, 3).asType(.bfloat16))
+        let pooledSafe = pooled.dim(1) > 0
+            ? contiguous(pooled.asType(.bfloat16))
+            : MLXArray.zeros([B, 1, headDim], dtype: .bfloat16)
+        let meta = MLXArray([Int32(offset), Int32(priorLocal), Int32(window), Int32(ratio)])
+        let scaleArr = MLXArray([scale])
+        return hcaPrefillMMAKernel(
+            [
+                qT, contiguous(localKV.asType(.bfloat16)), pooledSafe,
+                contiguous(sinks.asType(.bfloat16)), meta, scaleArr,
+            ],
+            template: [("HEAD_DIM", headDim)],
+            grid: ((NQ / 16) * 256, T, B),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[B, NQ, T, headDim]],
+            outputDTypes: [.bfloat16])[0].asType(q.dtype)
         #else
         return nil
         #endif
