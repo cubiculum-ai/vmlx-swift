@@ -792,6 +792,16 @@ public func loadWeights(
             }
         }
     }
+    // MTP heads shipped as a nested drafter folder (mlx-vlm's split layout, Granite Docling v2).
+    if loadPreservedMTP, let nested = model as? any NativeMTPNestedDrafterModel,
+        let drafter = try NativeMTPNestedDrafter.load(at: modelDirectory, model: nested)
+    {
+        for (name, weight) in drafter {
+            guard weights.updateValue(weight, forKey: name) == nil else {
+                throw JangLoaderError.invalidConfig("MTP drafter tensor \(name) is also in the target's shards")
+            }
+        }
+    }
     weights = model.sanitize(weights: weights, metadata: metadata)
 
     // The Prism v2 runtime expects FP16 inference even though its source norms
@@ -1577,6 +1587,7 @@ func shouldPreserveQwen4ExpJANGAffineMmapDtypes(modelDirectory: URL) -> Bool {
     let outerType = ((object["model_type"] as? String) ?? "").lowercased()
     let textType = ((textConfig?["model_type"] as? String) ?? "").lowercased()
     return outerType == "qwen4_exp" || textType == "qwen4_exp_text"
+        || outerType == "qwen4_moe" || textType == "qwen4_moe_text"
 }
 
 func shouldUseQwen4ExpNativeBF16Affine(modelDirectory: URL) -> Bool {
@@ -1592,7 +1603,8 @@ func shouldUseQwen4ExpNativeBF16Affine(modelDirectory: URL) -> Bool {
     let dtype = ((textConfig?["dtype"] as? String)
         ?? (object["dtype"] as? String)
         ?? "").lowercased()
-    return (outerType == "qwen4_exp" || textType == "qwen4_exp_text")
+    return (outerType == "qwen4_exp" || textType == "qwen4_exp_text"
+        || outerType == "qwen4_moe" || textType == "qwen4_moe_text")
         && ["bfloat16", "bf16"].contains(dtype)
 }
 
