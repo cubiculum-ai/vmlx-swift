@@ -594,6 +594,7 @@
 				mlx/api.h,
 				mlx/array.h,
 				mlx/backend/common/CMakeLists.txt,
+				mlx/backend/common/arange.h,
 				mlx/backend/common/binary.h,
 				mlx/backend/common/broadcasting.h,
 				mlx/backend/common/buffer_cache.h,
