@@ -80,6 +80,31 @@ struct GraniteDoclingRowExactVerifyTests {
                 let worst = abs(decoded[row].asType(.float32) - verified[row].asType(.float32)).max().item(Float.self)
                 #expect(equal, "quantized \(quantized), prompt \(promptLength), \(rows) rows: row \(row) differs by up to \(worst)")
             }
+            if !quantized {
+                // Dense weights stream once for all rows (RowExactDenseGEMV), not once per row: the kernel was
+                // admitted for the projections and for the tied-embedding logits. A refused shape would still be
+                // exact through the one-row calls, so exactness alone cannot show this.
+                for (k, n) in [(1024, 1024), (1024, 256), (1024, 2048), (2048, 1024), (1024, 133_800)] {
+                    #expect(RowExactDenseGEMV.verdict(dtype: .bfloat16, k: k, n: n, rows: rows) == true,
+                            "K \(k) N \(n), \(rows) rows")
+                }
+            }
+        }
+    }
+
+    /// MLX launches a custom Metal kernel only on the GPU: anywhere else, Linux included, the launch is a fatal error.
+    /// There a verify takes the one-row calls, which are its decode steps by construction, dense and affine alike.
+    @Test("On the CPU, every verify row equals its decode step through the one-row calls", arguments: [false, true])
+    func verifyRowsOnTheCPU(quantized: Bool) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let model = try Self.model(quantized: quantized)
+            let prompt = (0 ..< 13).map { Int32(($0 * 7919 + 17) % 133_000) }
+            let continuation: [Int32] = [11, 23, 47, 95]
+            let (decoded, verified) = Self.decodeAndVerify(model, prompt: prompt, tokens: continuation)
+            #expect(verified.dim(0) == continuation.count)
+            for row in 0 ..< continuation.count {
+                #expect((decoded[row] .== verified[row]).all().item(Bool.self), "quantized \(quantized): row \(row)")
+            }
         }
     }
 }
