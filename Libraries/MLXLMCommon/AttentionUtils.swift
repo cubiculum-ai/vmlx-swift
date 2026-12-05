@@ -109,6 +109,22 @@ public func attentionWithCacheUpdate(
             mask: mask
         )
     }
+    if let batchCache = cache as? BatchKVCache,
+        queries.dim(2) == 1,
+        keys.dim(2) == 1,
+        values.dim(2) == 1,
+        BatchKVCache.zeroCopyDecodeEnabled,
+        batchCache.supportsZeroCopyDecode,
+        let resolvedWindow = batchCache.zeroCopyDecodeWindow(for: mask)
+    {
+        return batchCache.attendZeroCopyDecode(
+            queries: queries,
+            keys: keys,
+            values: values,
+            scale: scale,
+            windowSize: resolvedWindow
+        )
+    }
     if let quantizedKVCache = cache as? QuantizedKVCacheProtocol {
         let (quantizedKeys, quantizedValues) = quantizedKVCache.updateQuantized(
             keys: keys, values: values)
@@ -126,8 +142,14 @@ public func attentionWithCacheUpdate(
         let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
 
         // Opt-in multi-row decode attention for 2–16-row speculative blocks (see MultiRowDecodeAttention). Causal,
-        // or an array mask the caller declared linear-chain causal; plain KVCacheSimple only (compile-path caches return full fixed-size buffers that need their mask).
-        if queries.dim(2) >= 2, MultiRowDecodeAttention.active, type(of: cache) == KVCacheSimple.self,
+        // or an array mask the caller declared linear-chain causal; plain KVCacheSimple (or QSAKVCache strictly
+        // with `.causal`, never a sparse `.array` mask). Compile-path caches return full fixed-size buffers that need their mask.
+        let multiRowCacheEligible: Bool = {
+            if type(of: cache) == KVCacheSimple.self { return true }
+            if cache is QSAKVCache, case .causal = mask { return true }
+            return false
+        }()
+        if queries.dim(2) >= 2, MultiRowDecodeAttention.active, multiRowCacheEligible,
             MultiRowDecodeAttention.eligible(queries: queries, keys: cachedKeys, values: cachedValues),
             MultiRowDecodeAttention.maskAllowed(
                 mask, queryLength: queries.dim(2), keyLength: cachedKeys.dim(2))

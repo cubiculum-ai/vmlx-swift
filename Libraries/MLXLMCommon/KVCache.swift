@@ -633,6 +633,13 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
             if let until = reservedRowsUntil {
                 needed = Swift.max(needed, until - previous)
                 reservedRowsUntil = nil
+            } else if let currentKeys = self.keys {
+                // Geometric-then-capped growth (2x up to +16384 rows per step) eliminates
+                // O(N^2 / 256) multi-TB copies at 128K-1M context while keeping short prompts
+                // (<= 256) at exact `step = 256` granularity.
+                let currentCap = currentKeys.dim(2)
+                let targetCap = Swift.min(Swift.max(step, currentCap * 2), currentCap + 16_384)
+                needed = Swift.max(needed, targetCap - previous)
             }
             let nSteps = (step + needed - 1) / step
             let kShape = [B, kvHeads, nSteps * step, kHeadDim]
@@ -928,7 +935,14 @@ public class QSAKVCache: KVCacheSimple {
             && indexerKeyStorage?.dtype == rawKeys.dtype
         if !sameLayout || end > indexerStorageCapacity {
             let quantum = max(1, step)
-            let capacity = ((end + quantum - 1) / quantum) * quantum
+            var targetEnd = end
+            if let until = reservedRowsUntil {
+                targetEnd = max(targetEnd, until)
+            } else if sameLayout, indexerStorageCapacity > 0 {
+                let geomCap = min(max(quantum, indexerStorageCapacity * 2), indexerStorageCapacity + 16_384)
+                targetEnd = max(targetEnd, geomCap)
+            }
+            let capacity = ((targetEnd + quantum - 1) / quantum) * quantum
             var storage = MLXArray.zeros(
                 [rawKeys.dim(0), capacity, rawKeys.dim(2)], dtype: rawKeys.dtype)
             if previous > 0, let old = indexerKeyStorage {
@@ -995,6 +1009,30 @@ public class QSAKVCache: KVCacheSimple {
             }
         }
         return trimmed
+    }
+
+    public override func compactTreeWindow(window: Int, keptRows: [Int]) -> Bool {
+        let start = offset - window
+        guard start >= 0, keptRows.count <= window else { return false }
+        let keep = keptRows.count
+        guard super.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+        if let storage = indexerKeyStorage, indexerKeyCount >= start + window {
+            if keptRows != Array(0 ..< keep) {
+                let index = MLXArray(keptRows.map { Int32(start + $0) })
+                let moved = take(storage[0..., ..<indexerKeyCount, 0...], index, axis: 1)
+                indexerKeyStorage?[0..., start ..< (start + keep), 0...] = moved
+            }
+            indexerKeyCount = start + keep
+        } else {
+            indexerKeyCount = min(indexerKeyCount, offset)
+        }
+        if derivedPooledCompressRatio > 0 {
+            derivedPooledBlockCount = min(
+                derivedPooledBlockCount, offset / derivedPooledCompressRatio)
+        } else {
+            dropDerivedPooledBlocks()
+        }
+        return true
     }
 
     public override func copy() -> any KVCache {
@@ -1515,9 +1553,19 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         let vHeadDim = values.dim(3)
         let prev = offset
 
-        // Check if we need to expand the cache
+        // Check if we need to expand the cache (geometric-then-capped growth avoids O(N^2) copies at 32K–1M).
         if self.keys == nil || (prev + numSteps) > self.keys!.0.dim(-2) {
-            let newSteps = ((step + numSteps - 1) / step) * step
+            let existingCap = self.keys?.0.dim(-2) ?? 0
+            let required = prev + numSteps
+            let targetCap: Int
+            if existingCap > 0 {
+                let geomCap = min(max(step, existingCap * 2), existingCap + 16_384)
+                targetCap = max(required, geomCap)
+            } else {
+                targetCap = required
+            }
+            let alignedCap = ((targetCap + step - 1) / step) * step
+            let newSteps = existingCap > 0 ? (alignedCap - prev) : alignedCap
             let shape = [B, nKVHeads, newSteps]
 
             if let existingKeys = self.keys, let existingValues = self.values {
@@ -1908,6 +1956,10 @@ public class MambaCache: ArraysCache {
     /// synchronous GPU->CPU `asArray` readbacks on every decode token. Automatically
     /// cleared on any direct write to slot 2 or `state` restore.
     public var pleHostHistory: [Int32]?
+    /// Host-side mirror of staged verify `[priorHistory + blockIds]` for PLE so
+    /// `commitVerifyStaged` updates `pleHostHistory` on host without forcing a
+    /// GPU->CPU readback on the next cycle.
+    public var pleStagedHostHistory: [Int32]?
 
     public override subscript(idx: Int) -> MLXArray? {
         get { super[idx] }
@@ -2037,6 +2089,7 @@ public class MambaCache: ArraysCache {
     public func clearVerifyStaging() {
         verifyStagingSlots = Array(repeating: nil, count: verifyStagingSlots.count)
         verifyStagedRowStates = nil
+        pleStagedHostHistory = nil
     }
 
     /// Row-exact staged verify only: the recurrent state after each verify row, so a partial
@@ -2497,6 +2550,24 @@ public func quantizedScaledDotProductAttention(
     bits: Int = 8,
     mode: QuantizationMode = .affine
 ) -> MLXArray {
+    if QuantizedFlashDecodeAttention.isEligible(
+        queries: queries,
+        quantizedKeys: quantizedKeys,
+        quantizedValues: quantizedValues,
+        mask: mask,
+        groupSize: groupSize,
+        bits: bits,
+        mode: mode)
+    {
+        return QuantizedFlashDecodeAttention.attend(
+            queries: queries,
+            quantizedKeys: quantizedKeys,
+            quantizedValues: quantizedValues,
+            scale: scale,
+            mask: mask,
+            groupSize: groupSize,
+            bits: bits)
+    }
 
     let (B, nQHeads, L, D) = (queries.dim(0), queries.dim(1), queries.dim(2), queries.dim(3))
     let nKVHeads = quantizedKeys.0.dim(-3)

@@ -200,6 +200,28 @@ struct BatchSlot {
     /// finished in `finishSlot`.
     var nanTrace: NaNLogitsTrace?
 
+    /// Cached decode-compatibility grouping key (kvMode + per-layer cache types).
+    /// Computed once on first lookup and invalidated only when `maybeCompressSlotCache`
+    /// mutates `cache` (avoids `B * L` `String(reflecting:)` calls on every decode step).
+    var cachedCompatibilityKey: String? = nil
+
+    /// Token sampled on the previous decode step whose GPU readback (`item(Int.self)`)
+    /// is deferred by 1 step so step `k` runs on the GPU while step `k-1` is retired on CPU.
+    var pendingOutputToken: MLXArray? = nil
+
+    /// Set when a non-trimmable hybrid cache forwarded an EOS token during 1-step
+    /// double-buffered lookahead so `finishSlot` keys the post-answer cache accurately.
+    var forwardedEOSTokenID: Int? = nil
+
+    /// Whether `stepPrefill` has already executed the one-time prefix cache lookup for this slot.
+    var prefillCacheLookupDone: Bool = false
+
+    /// Remaining prompt input awaiting chunked prefill when interleaved with active decode slots.
+    var pendingPrefillInput: LMInput? = nil
+
+    /// Whether prefill began from a genuinely cold zero-offset cache covering the entire prompt.
+    var canonicalPrefillStart: Bool = false
+
     // MARK: - Sampling
 
     /// Sample a token from logits, applying processor and sampler.

@@ -34,14 +34,98 @@ enum NativeMTPRuntimeError: Error, CustomStringConvertible {
 }
 
 private struct NativeMTPCacheCheckpoint {
-    let cache: [KVCache]
+    /// `VMLX_MTP_LIGHT_CHECKPOINT=0` restores legacy per-cycle `cache.map { $0.copy() }`
+    /// snapshots for A/B testing. Default ON preserves MLX buffer donation on `KVCacheSimple`
+    /// and `QSAKVCache` (saving only scalar offsets and rewinding via O(1) `.trim(...)`) and
+    /// avoids copying immutable `MambaCache` recurrent tensors on `input_capture_staged` verify
+    /// forwards where committed recurrent slots are never modified until `commitVerifyStaged`.
+    static let lightCheckpointEnabled =
+        ProcessInfo.processInfo.environment["VMLX_MTP_LIGHT_CHECKPOINT"] != "0"
 
-    init(_ cache: [KVCache]) {
-        self.cache = cache.map { $0.copy() }
+    private enum Entry {
+        case simple(KVCacheSimple, offset: Int)
+        case qsa(QSAKVCache, offset: Int, mediaPositionOffset: Int?)
+        case stagedMamba(MambaCache, offset: Int)
+        case copied(KVCache)
+    }
+
+    private let entries: [Entry]
+
+    init(_ cache: [KVCache], stagedVerify: Bool = false) {
+        if !Self.lightCheckpointEnabled {
+            self.entries = cache.map { .copied($0.copy()) }
+            return
+        }
+        self.entries = cache.map { layer in
+            if type(of: layer) == QSAKVCache.self, let qsa = layer as? QSAKVCache {
+                return .qsa(qsa, offset: qsa.offset, mediaPositionOffset: qsa.mediaPositionOffset)
+            }
+            if type(of: layer) == KVCacheSimple.self, let simple = layer as? KVCacheSimple {
+                return .simple(simple, offset: simple.offset)
+            }
+            if stagedVerify, type(of: layer) == MambaCache.self, let mamba = layer as? MambaCache {
+                return .stagedMamba(mamba, offset: mamba.offset)
+            }
+            return .copied(layer.copy())
+        }
     }
 
     func restore(into target: inout [KVCache]) {
-        target = cache.map { $0.copy() }
+        if target.count != entries.count {
+            target = entries.map { entry in
+                switch entry {
+                case .simple(let layer, let savedOffset):
+                    if layer.offset > savedOffset {
+                        layer.trim(layer.offset - savedOffset)
+                    }
+                    return layer
+                case .qsa(let layer, let savedOffset, let savedMediaOffset):
+                    if layer.offset > savedOffset {
+                        layer.trim(layer.offset - savedOffset)
+                    }
+                    layer.mediaPositionOffset = savedMediaOffset
+                    return layer
+                case .stagedMamba(let layer, let savedOffset):
+                    layer.clearVerifyStaging()
+                    if layer.persistentSlotCount < layer.slotCount {
+                        for slot in layer.persistentSlotCount ..< layer.slotCount {
+                            layer[slot] = nil
+                        }
+                    }
+                    layer.offset = savedOffset
+                    return layer
+                case .copied(let snapshot):
+                    return snapshot.copy()
+                }
+            }
+            return
+        }
+        for i in entries.indices {
+            switch entries[i] {
+            case .simple(let layer, let savedOffset):
+                if layer.offset > savedOffset {
+                    layer.trim(layer.offset - savedOffset)
+                }
+                target[i] = layer
+            case .qsa(let layer, let savedOffset, let savedMediaOffset):
+                if layer.offset > savedOffset {
+                    layer.trim(layer.offset - savedOffset)
+                }
+                layer.mediaPositionOffset = savedMediaOffset
+                target[i] = layer
+            case .stagedMamba(let layer, let savedOffset):
+                layer.clearVerifyStaging()
+                if layer.persistentSlotCount < layer.slotCount {
+                    for slot in layer.persistentSlotCount ..< layer.slotCount {
+                        layer[slot] = nil
+                    }
+                }
+                layer.offset = savedOffset
+                target[i] = layer
+            case .copied(let snapshot):
+                target[i] = snapshot.copy()
+            }
+        }
     }
 }
 
@@ -257,8 +341,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
     var tokenCount = 0
     var promptPrefillTime: TimeInterval = 0
+    private let ownsCache: Bool
     private var endedOnToolCall = false
     var storesToolCallTurnBoundary: Bool { model is ToolCallTurnBoundaryModel }
+    var storesPagedToolCallTurnBoundary: Bool {
+        cacheCoordinator?.usesPagedTier == true && canTrimPromptCache(cache)
+    }
     mutating func noteEndedOnToolCall() { endedOnToolCall = true }
     // Returning nil ends the sequence, but must not erase a verifier error
     // or let a direct caller resume a partially committed speculative cycle.
@@ -284,6 +372,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private var nextMain: MLXArray?
     private var drafts: [MLXArray] = []
     private var draftProbabilities: [MLXArray] = []
+    /// Optional active-vocabulary split for greedy MTP drafting (cuts LM-head projection ~39%
+    /// on Qwen4 while target verification always scores the full vocabulary).
+    private let draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)?
+    private var draftActiveVocabInRange: Bool
     /// Sampled requests with a top-k filter: batched lossless acceptance on the host from one
     /// readback per cycle (SpeculativeTopKAcceptance.swift). `nil` = greedy or no top-k.
     private let topKAcceptance: SpeculativeTopKAcceptance.Filter?
@@ -324,6 +416,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     }
     private static let prefetchQueue = DispatchQueue(
         label: "vmlx.mtp.verify-prefetch", qos: .userInitiated)
+    /// Persistent cross-thread stream reused across prefetched verify cycles instead of
+    /// allocating a fresh MLX.Stream per cycle.
+    private var prefetchStream: MLX.Stream?
     private var pendingVerify: PendingVerify?
     /// The next paused-AR step, built and submitted before the current token was read back.
     private var arLookahead: (output: NativeMTPForwardResult, token: MLXArray)?
@@ -700,6 +795,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
 
         var effectiveParameters = parameters
+        effectiveParameters.applyRecommendedPrefillStepSize(for: model)
         if let coordinator = cacheCoordinator {
             let policy = coordinator.config.resolveKVPolicy(
                 kvMode: parameters.kvMode,
@@ -718,6 +814,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
         self.model = model
         self.nanTrace = NaNLogitsTrace(model: String(describing: type(of: model)))
+        self.ownsCache = cache == nil
         self.cache = cache ?? model.newCache(parameters: effectiveParameters)
         self.mtpCache = model.makeNativeMTPCache()
         self.cacheCoordinator = cacheCoordinator
@@ -735,6 +832,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let depthCap = NativeMTPDepthPolicy.runtimeTopRung(model: model)
         let resolvedDepth = try effectiveParameters.nativeMTPDepthPolicy.resolve(
             requestedDepth: requestedDepth, runtimeCap: depthCap)
+        // Untiled NAX BM=16 / Metal3LaneQMM only beats MLX QMV at verify widths >= 8; for narrow
+        // Native MTP depths (D1..D3, verify width 2..4), keep stock QMV so M=4 isn't padded to 16.
+        if resolvedDepth.maximumDepth >= 7 {
+            LaneQMM.installForSpeculativeOrBatchedTarget(model)
+        }
         self.adaptiveDepthCeiling = resolvedDepth.maximumDepth
         self.depth = resolvedDepth.initialDepth
         self.currentDepth = resolvedDepth.initialDepth
@@ -750,6 +852,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let promptTokenIds = input.text.tokens.reshaped(-1).asArray(Int.self)
         let promptTokenElapsed = NativeMTPClock.now() - promptTokenStart
         self.promptTokenIds = promptTokenIds
+        let envVocabSubset = ProcessInfo.processInfo.environment["VMLX_DRAFT_VOCAB_SUBSET"] != "0"
+        let activeSplit = envVocabSubset ? (model as? any TokenEmbedderModel)?.draftActiveVocabSplit : nil
+        self.draftActiveVocabSplit = activeSplit
+        if let activeSplit {
+            self.draftActiveVocabInRange = promptTokenIds.allSatisfy {
+                $0 < activeSplit.prefixCount || $0 >= activeSplit.suffixStart
+            }
+        } else {
+            self.draftActiveVocabInRange = false
+        }
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
         self.restoredPrefixStart = input.cachePrefixTokenCounts.contains { $0 > 0 }
         self.originalInput = input
@@ -1027,6 +1139,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 restoredTokenCount: Swift.max(
                     0, input.text.tokens.size - inputForPrepare.text.tokens.size))
         }
+        let reservedPromptRows =
+            (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
+            + inputForPrepare.text.tokens.size
+        for layer in self.cache {
+            (layer as? KVCacheSimple)?.reserveRows(until: reservedPromptRows)
+        }
         let prepared = try NativeMTPPromptPrimer.$current.withValue(primer) {
             try prepareCapturingCacheBoundaries(
                 inputForPrepare, windowSize: effectiveParameters.prefillStepSize,
@@ -1141,7 +1259,15 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         self.seedMainForwardCount += 1
 
         nextMain = secondToken
-        pendingTokens.append(recordMaterializeSync { secondToken.item(Int.self) })
+        let secondID = recordMaterializeSync { secondToken.item(Int.self) }
+        pendingTokens.append(secondID)
+        if let split = self.draftActiveVocabSplit, self.draftActiveVocabInRange {
+            if (firstID >= split.prefixCount && firstID < split.suffixStart)
+                || (secondID >= split.prefixCount && secondID < split.suffixStart)
+            {
+                self.draftActiveVocabInRange = false
+            }
+        }
         let draftStart = NativeMTPClock.now()
         prefillProgressHandler?(
             PrefillProgress(
@@ -1157,7 +1283,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             depth: self.currentDepth,
             sampler: sampler,
             speculativeSampler: speculativeSampler,
-            processor: processor)
+            processor: processor,
+            activeVocabSplit: self.draftActiveVocabInRange ? self.draftActiveVocabSplit : nil)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
@@ -1241,6 +1368,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         pendingIndex += 1
         tokenCount += 1
         lastReturnedTokenId = token
+        if let split = draftActiveVocabSplit, draftActiveVocabInRange,
+            token >= split.prefixCount, token < split.suffixStart
+        {
+            draftActiveVocabInRange = false
+        }
         lastTokenReturnedAt = NativeMTPClock.now()
         return token
     }
@@ -1354,7 +1486,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             ))
 
             func store(
-                tokens: [Int], snapshot: [KVCache], label: String, isStableRoot: Bool = false
+                tokens: [Int], snapshot: [KVCache], label: String, isStableRoot: Bool = false,
+                pagedOnly: Bool = false
             ) {
                 guard !tokens.isEmpty else { return }
                 // Post-generation tail breakdown (VMLX_CACHE_FETCH_TRACE=1): live
@@ -1443,7 +1576,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     chainId: cacheInitParameters.cacheChainId,
                     isStableRoot: isStableRoot,
                     isResumeBoundary: label == "history-boundary" || label == "gen-suffix-stripped",
-                    isPostAnswer: label == "post-answer")
+                    isPostAnswer: label == "post-answer",
+                    pagedOnly: pagedOnly)
             }
 
             if shouldPersistExactWarmupPrompt, !usesCanonicalHybridBoundary {
@@ -1547,7 +1681,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 !cache.isEmpty
             {
                 let postAnswerTokens = promptTokenIds + generatedTokenIds
-                let postAnswerSnapshot = cache.map { $0.copy() }
+                let postAnswerSnapshot = ownsCache ? cache : cache.map { $0.copy() }
+                let pagedOnlyToolCallBoundary =
+                    endedOnToolCall && !storesToolCallTurnBoundary && storesPagedToolCallTurnBoundary
                 let offsets = postAnswerSnapshot.map(\.offset)
                 let leafOffsets = Set(cacheBoundaryLeafOffsets(postAnswerSnapshot))
                 // A verify that accepted the stop token as a draft committed its row, so every
@@ -1592,12 +1728,14 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                     store(
                         tokens: postAnswerTokens + [stopRowToken],
                         snapshot: postAnswerSnapshot,
-                        label: "post-answer")
+                        label: "post-answer",
+                        pagedOnly: pagedOnlyToolCallBoundary)
                 } else if let forwardedStopTail {
                     store(
                         tokens: postAnswerTokens + forwardedStopTail,
                         snapshot: postAnswerSnapshot,
-                        label: "post-answer")
+                        label: "post-answer",
+                        pagedOnly: pagedOnlyToolCallBoundary)
                 } else if let offset = offsets.first,
                    offsets.allSatisfy({ $0 == offset })
                 {
@@ -1605,7 +1743,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                         store(
                             tokens: postAnswerTokens,
                             snapshot: postAnswerSnapshot,
-                            label: "post-answer")
+                            label: "post-answer",
+                            pagedOnly: pagedOnlyToolCallBoundary)
                     } else if offset > postAnswerTokens.count {
                         let trimCount = offset - postAnswerTokens.count
                         if canTrimPromptCache(postAnswerSnapshot),
@@ -1615,7 +1754,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                             store(
                                 tokens: postAnswerTokens,
                                 snapshot: postAnswerSnapshot,
-                                label: "post-answer")
+                                label: "post-answer",
+                                pagedOnly: pagedOnlyToolCallBoundary)
                         }
                     }
                 }
@@ -2242,7 +2382,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 (canCommitVerifierCache && !requiresSequentialRepair && !replayChunkCommit
                     && !lazyChunkRepair && !needsBatchedVerifierRecovery)
                 ? nil
-                : NativeMTPCacheCheckpoint(cache)
+                : NativeMTPCacheCheckpoint(cache, stagedVerify: stagedVerify)
             cacheSnapshotRestoreTime += NativeMTPClock.now() - checkpointStart
         }
         let forwardVerifierMode = stagedVerify
@@ -2638,6 +2778,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             let room = (maxTokens ?? Int.max / 2) - tokenCount - queued - 1
             copyWindow = copyProposer?.propose(room: room) ?? []
         }
+        if let split = draftActiveVocabSplit, draftActiveVocabInRange {
+            for t in pendingTokens where t >= split.prefixCount && t < split.suffixStart {
+                draftActiveVocabInRange = false
+                break
+            }
+        }
         let draftStart = NativeMTPClock.now()
         let draftBatch = Self.makeDrafts(
             model: model,
@@ -2648,7 +2794,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             depth: copyWindow.isEmpty ? currentDepth : 1,
             sampler: sampler,
             speculativeSampler: speculativeSampler,
-            processor: processor)
+            processor: processor,
+            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
         if copyWindow.isEmpty {
             drafts = draftBatch.tokens
             draftProbabilities = draftBatch.probabilities
@@ -2712,7 +2859,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let requestedArray = stacked(requested.map { $0.reshaped(-1).asType(.int32) })
         let input = requestedArray.reshaped(1, requested.count)
         let checkpointStart = NativeMTPClock.now()
-        let checkpoint = NativeMTPCacheCheckpoint(cache)
+        let checkpoint = NativeMTPCacheCheckpoint(cache, stagedVerify: true)
         cacheSnapshotRestoreTime += NativeMTPClock.now() - checkpointStart
         let verifyStart = NativeMTPClock.now()
         // Native MLX operations may omit an explicit stream. Core 0.32's
@@ -2720,7 +2867,14 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         // graph is scheduled on prefetchQueue below. Bind native operations
         // to Swift's cross-thread stream while constructing AND scheduling
         // the graph; otherwise hybrid verify can trap on the worker thread.
-        let stream = MLX.Stream()
+        let stream: MLX.Stream
+        if let existing = prefetchStream {
+            stream = existing
+        } else {
+            let created = MLX.Stream()
+            prefetchStream = created
+            stream = created
+        }
         let capturedModel = model
         let capturedCache = cache
         var preparedVerifier: NativeMTPForwardResult!
@@ -3174,7 +3328,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             depth: currentDepth,
             sampler: sampler,
             speculativeSampler: speculativeSampler,
-            processor: processor)
+            processor: processor,
+            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
@@ -3832,6 +3987,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             draftProbabilities.removeAll(keepingCapacity: true)
             return
         }
+        if let split = draftActiveVocabSplit, draftActiveVocabInRange {
+            for t in pendingTokens where t >= split.prefixCount && t < split.suffixStart {
+                draftActiveVocabInRange = false
+                break
+            }
+        }
         let draftStart = NativeMTPClock.now()
         let draftBatch = Self.makeDrafts(
             model: model,
@@ -3842,7 +4003,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             depth: currentDepth,
             sampler: sampler,
             speculativeSampler: speculativeSampler,
-            processor: processor)
+            processor: processor,
+            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
@@ -4126,7 +4288,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         depth: Int,
         sampler: LogitSampler,
         speculativeSampler: SpeculativeSamplingController,
-        processor: LogitProcessor?
+        processor: LogitProcessor?,
+        activeVocabSplit: (prefixCount: Int, suffixStart: Int)? = nil
     ) -> DraftBatch {
         // Block drafters (LiLiCorr) propose the whole path in one call. The
         // path is deterministic, so the verifier gets point masses: greedy
@@ -4197,29 +4360,53 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         var token = nextToken
         var draftProcessor = processor
         for _ in 0 ..< depth {
-            let out = model.nativeMTPForward(
-                hiddenStates: hidden,
-                nextTokenIds: Self.tokenInput(token),
-                cache: mtpCache)
+            let out: NativeMTPForwardResult
+            let usedSubsetSplit: (prefixCount: Int, suffixStart: Int)?
+            if let split = activeVocabSplit, speculativeSampler.isGreedy, draftProcessor == nil {
+                let scope = NativeMTPDraftVocabScope.Scope(
+                    prefixCount: split.prefixCount, suffixStart: split.suffixStart)
+                out = NativeMTPDraftVocabScope.with(scope) {
+                    model.nativeMTPForward(
+                        hiddenStates: hidden,
+                        nextTokenIds: Self.tokenInput(token),
+                        cache: mtpCache)
+                }
+                usedSubsetSplit = scope.usedSubset ? split : nil
+            } else {
+                out = model.nativeMTPForward(
+                    hiddenStates: hidden,
+                    nextTokenIds: Self.tokenInput(token),
+                    cache: mtpCache)
+                usedSubsetSplit = nil
+            }
             forwardCount += 1
             let draft = Self.sampleLast(
                 logits: out.logits,
                 sampler: sampler,
                 speculativeSampler: speculativeSampler,
                 processor: &draftProcessor)
+            let draftToken: MLXArray
+            if let split = usedSubsetSplit {
+                let prefix = Int32(split.prefixCount)
+                let gap = Int32(split.suffixStart - split.prefixCount)
+                let t32 = draft.token.asType(.int32)
+                draftToken = MLX.where(t32 .>= prefix, t32 + gap, t32).asType(draft.token.dtype)
+            } else {
+                draftToken = draft.token
+            }
             // Dispatch, do not drain: the verify forward consumes these
             // on-graph and the NEXT cycle reads every draft id in one
             // batched readback. A per-level MLX.eval here stalled the whole
             // pipeline once per draft for a value nobody reads yet.
             let syncStart = NativeMTPClock.now()
-            asyncEval(draft.token, out.hiddenStates)
+            asyncEval(draftToken, out.hiddenStates)
             materializeSyncTime += NativeMTPClock.now() - syncStart
-            tokens.append(draft.token)
+            tokens.append(draftToken)
             if !speculativeSampler.isGreedy {
                 probabilities.append(draft.probabilities)
             }
             hidden = Self.lastHidden(out.hiddenStates)
-            token = draft.token
+            token = draftToken
         }
 
         return DraftBatch(

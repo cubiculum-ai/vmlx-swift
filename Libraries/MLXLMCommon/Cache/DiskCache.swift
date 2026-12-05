@@ -316,6 +316,10 @@ public final class DiskCache: @unchecked Sendable {
                 prefixes.insert("mamba_" + name.dropFirst("__cache_list_".count).dropLast("_kind__".count))
             } else if name.hasPrefix("mamba_"), let range = name.range(of: "_state") {
                 prefixes.insert(String(name[..<range.lowerBound]))
+            } else if name.hasPrefix("mamba_"), let range = name.range(of: "_q8_") {
+                prefixes.insert(String(name[..<range.lowerBound]))
+            } else if name.hasPrefix("mamba_"), let range = name.range(of: "_q8s_") {
+                prefixes.insert(String(name[..<range.lowerBound]))
             }
         }
         guard !prefixes.isEmpty else { return .absent }
@@ -330,10 +334,33 @@ public final class DiskCache: @unchecked Sendable {
                   let occupied = readInts("__\(prefix)_occupied__"), !occupied.isEmpty,
                   occupied.count <= Int(slots[0]), Set(occupied).count == occupied.count,
                   occupied.contains(0), occupied.allSatisfy({ $0 >= 0 && $0 < slots[0] }),
-                  let offset = readInts("__\(prefix)_offset__"), offset.count == 1, offset[0] >= 0,
-                  Set(names.filter { $0.hasPrefix("\(prefix)_state") })
-                    == Set(occupied.map { "\(prefix)_state\($0)" })
+                  let offset = readInts("__\(prefix)_offset__"), offset.count == 1, offset[0] >= 0
             else { return .incomplete }
+            // Each occupied slot must be stored EITHER as raw `\(prefix)_state\(s)` OR as
+            // block-32 INT8 `\(prefix)_q8_\(s)` + `\(prefix)_q8s_\(s)` (never both, no stray keys).
+            var expectedKeys = Set<String>()
+            for s in occupied {
+                let rawKey = "\(prefix)_state\(s)"
+                let q8Key = "\(prefix)_q8_\(s)"
+                let q8sKey = "\(prefix)_q8s_\(s)"
+                let hasRaw = names.contains(rawKey)
+                let hasQ8 = names.contains(q8Key)
+                let hasQ8s = names.contains(q8sKey)
+                if hasRaw && !hasQ8 && !hasQ8s {
+                    expectedKeys.insert(rawKey)
+                } else if !hasRaw && hasQ8 && hasQ8s {
+                    expectedKeys.insert(q8Key)
+                    expectedKeys.insert(q8sKey)
+                } else {
+                    return .incomplete
+                }
+            }
+            let actualKeys = Set(names.filter {
+                $0.hasPrefix("\(prefix)_state")
+                    || $0.hasPrefix("\(prefix)_q8_")
+                    || $0.hasPrefix("\(prefix)_q8s_")
+            })
+            guard actualKeys == expectedKeys else { return .incomplete }
         }
         return .native
     }
@@ -571,6 +598,115 @@ public final class DiskCache: @unchecked Sendable {
     /// an inherited file before it can take the fast path.
     private var validatedFiles: [String: ValidatedRecord] = [:]
 
+    /// Content-addressed KV block width in tokens for delta-only multi-turn SSD writes (default 4096).
+    public var blockDeduplicationTokens: Int = DiskCacheBlockStore.defaultBlockTokens
+    /// Number of immutable 4K-token KV blocks reused from disk without rewriting.
+    public private(set) var blockStoreHits: Int = 0
+    /// Number of new 4K-token KV blocks written to `<cacheDir>/blocks/`.
+    public private(set) var blockStoreWrites: Int = 0
+    /// Block hashes already validated on disk in this process.
+    private var validatedBlocks: Set<String> = []
+    private var blocksDir: URL {
+        cacheDir.appendingPathComponent(DiskCacheBlockStore.blocksDirectoryName, isDirectory: true)
+    }
+
+    private func _blockExistsAndValidLocked(blockHash: String, url: URL) -> Bool {
+        if validatedBlocks.contains(blockHash) {
+            if let fp = _fileFingerprint(url: url), fp.size > 0 { return true }
+            validatedBlocks.remove(blockHash)
+            return false
+        }
+        guard let fp = _fileFingerprint(url: url), fp.size > 0,
+              Self.isCompleteSafetensors(url: url)
+        else { return false }
+        validatedBlocks.insert(blockHash)
+        return true
+    }
+
+    private func _recordBlockRefsLocked(
+        entryHash: String,
+        allBlockHashes: [String],
+        writtenBlockSizes: [(hash: String, size: Int)]
+    ) {
+        for (bHash, _) in writtenBlockSizes {
+            validatedBlocks.insert(bHash)
+        }
+        guard db != nil, indexHasV2Columns else { return }
+        for (bHash, bSize) in writtenBlockSizes {
+            _runLocked(
+                "INSERT OR IGNORE INTO kv_blocks (block_hash, file_size) VALUES (?, ?)",
+                [.text(bHash), .int(Int64(bSize))])
+        }
+        _runLocked("DELETE FROM kv_block_refs WHERE entry_hash = ?", [.text(entryHash)])
+        for (idx, bHash) in allBlockHashes.enumerated() {
+            _runLocked(
+                "INSERT OR REPLACE INTO kv_block_refs (entry_hash, block_hash, block_index) VALUES (?, ?, ?)",
+                [.text(entryHash), .text(bHash), .int(Int64(idx))])
+        }
+    }
+
+    private func _releaseBlockRefsForEntryLocked(hash: String) {
+        guard db != nil, indexHasV2Columns else { return }
+        _runLocked("DELETE FROM kv_block_refs WHERE entry_hash = ?", [.text(hash)])
+        var orphaned: [String] = []
+        _queryLocked(
+            """
+            SELECT b.block_hash FROM kv_blocks b
+            LEFT JOIN kv_block_refs r ON b.block_hash = r.block_hash
+            WHERE r.block_hash IS NULL
+            """
+        ) { stmt in
+            if let ptr = sqlite3_column_text(stmt, 0) {
+                orphaned.append(String(cString: ptr))
+            }
+        }
+        for bHash in orphaned {
+            validatedBlocks.remove(bHash)
+            let bURL = blocksDir.appendingPathComponent("\(bHash).safetensors")
+            _ = Self.removeRegularFile(at: bURL)
+            _runLocked("DELETE FROM kv_blocks WHERE block_hash = ?", [.text(bHash)])
+        }
+    }
+
+    private func _blockPayloadBytesLocked() -> Int64 {
+        guard db != nil, indexHasV2Columns else { return 0 }
+        var bytes: Int64 = 0
+        _queryLocked("SELECT \(_usageSQLLocked("file_size")) FROM kv_blocks") { stmt in
+            bytes = _indexedBytesLocked(stmt, 0)
+        }
+        return bytes
+    }
+
+    private static func writeMissingBlocks(
+        _ missingBlocks: [DiskCacheBlockStore.BlockWriteSpec],
+        blocksDir: URL
+    ) throws -> (writtenBytes: Int, sizes: [(hash: String, size: Int)]) {
+        guard !missingBlocks.isEmpty else { return (0, []) }
+        try FileManager.default.createDirectory(at: blocksDir, withIntermediateDirectories: true)
+        var totalWritten = 0
+        var sizes: [(hash: String, size: Int)] = []
+        sizes.reserveCapacity(missingBlocks.count)
+        for spec in missingBlocks {
+            let bTmp = Self.temporaryURL(for: spec.url)
+            _ = Self.removeRegularFile(at: bTmp)
+            let n = try SafetensorsByteWriter.write(spec.tensors, metadata: ["format": "mlx"], to: bTmp)
+            guard Self.isCompleteSafetensors(url: bTmp) else {
+                _ = Self.removeRegularFile(at: bTmp)
+                throw DiskCacheIntegrityError.incompleteWrite(spec.url.lastPathComponent)
+            }
+            let code = Self.renameFile(from: bTmp, to: spec.url)
+            guard code == 0 else {
+                _ = Self.removeRegularFile(at: bTmp)
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            let fSize =
+                (try? FileManager.default.attributesOfItem(atPath: spec.url.path))?[.size] as? Int ?? n
+            totalWritten += n
+            sizes.append((spec.hash, fSize))
+        }
+        return (totalWritten, sizes)
+    }
+
     // MARK: Write-behind (publish the store, persist in the background)
     //
     // A store used to write its file synchronously: the producer task (and so the next turn, which
@@ -760,9 +896,53 @@ public final class DiskCache: @unchecked Sendable {
         return (resident.count, residentBytes, residentHits)
     }
 
-    /// Fraction of MLX's memory limit above which a payload is not kept resident (advisory only:
-    /// the payload is then dropped once written, as before, and served from the SSD next time).
+    /// Fraction of MLX's memory limit above which a payload is not kept resident when the host's
+    /// kernel physical footprint is unavailable (non-Darwin fallback).
     static let residentMemoryLimitFraction = 0.92
+
+    /// Fraction of host physical memory (`TASK_VM_INFO.phys_footprint` vs `physicalMemory`) above
+    /// which older resident entries are trimmed before admitting a new payload. Uses real physical
+    /// footprint rather than MLX allocator bookkeeping (`Memory.activeMemory` vs `Memory.memoryLimit`)
+    /// so constrained 16–32 GB M1–M4 Macs running mmap/JANG models keep active tool-call checkpoints
+    /// in RAM instead of prematurely wiping the resident set to zero.
+    static let residentPhysicalMemoryFraction = 0.90
+
+    /// Compute the post-insertion resident byte target for `candidateBytes`, or `nil` when even
+    /// evicting every older resident entry cannot keep the process inside physical headroom.
+    static func residentRetentionTargetBytes(
+        residentBytes: Int,
+        candidateBytes: Int,
+        residentBudget: Int,
+        physicalFootprintBytes: UInt64?,
+        physicalMemoryBytes: UInt64,
+        mlxActiveBytes: Int,
+        mlxLimitBytes: Int
+    ) -> Int? {
+        guard residentBudget > 0, candidateBytes > 0, candidateBytes <= residentBudget else {
+            return nil
+        }
+        if let physicalFootprintBytes, physicalMemoryBytes > 0 {
+            let ceiling = Int(Double(physicalMemoryBytes) * residentPhysicalMemoryFraction)
+            let footprint = Int(clamping: physicalFootprintBytes)
+            if footprint <= ceiling {
+                return residentBudget
+            }
+            // Under real physical pressure, shed older LRU entries first so the brand-new
+            // post-tool-call tip still stays resident whenever shedding old turns recovers
+            // enough headroom. Only refuse when even freeing all older entries cannot fit.
+            let excess = footprint - ceiling
+            guard residentBytes >= excess else { return nil }
+            let remainingOld = residentBytes - excess
+            let (totalAllowed, overflow) = remainingOld.addingReportingOverflow(candidateBytes)
+            return min(residentBudget, overflow ? residentBudget : totalAllowed)
+        }
+        if mlxLimitBytes > 0,
+            Double(mlxActiveBytes) > Self.residentMemoryLimitFraction * Double(mlxLimitBytes)
+        {
+            return nil
+        }
+        return residentBudget
+    }
 
     /// Keep `arrays` resident for `hash`. Caller holds `lock`.
     private func _retainResidentLocked(
@@ -775,9 +955,16 @@ public final class DiskCache: @unchecked Sendable {
         }
         if let existing = resident.removeValue(forKey: hash) { residentBytes -= existing.bytes }
         guard bytes <= _residentByteBudget else { return }
-        let limit = Memory.memoryLimit
-        if limit > 0, Double(Memory.activeMemory) > Self.residentMemoryLimitFraction * Double(limit) {
-            // Under memory pressure the RAM copy would be the first thing to cost the next prefill.
+        guard let retentionTarget = Self.residentRetentionTargetBytes(
+            residentBytes: residentBytes,
+            candidateBytes: bytes,
+            residentBudget: _residentByteBudget,
+            physicalFootprintBytes: CacheStoreBudget.currentProcessPhysicalFootprintBytes(),
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            mlxActiveBytes: max(0, Memory.activeMemory),
+            mlxLimitBytes: max(0, Memory.memoryLimit)
+        ) else {
+            // Under real memory pressure the RAM copy would be the first thing to cost the next prefill.
             _trimResidentLocked(protecting: nil, toBytes: 0)
             return
         }
@@ -785,7 +972,7 @@ public final class DiskCache: @unchecked Sendable {
         resident[hash] = ResidentEntry(
             arrays: arrays, tokenCount: tokenCount, bytes: bytes, file: file, lastUse: residentClock)
         residentBytes += bytes
-        _trimResidentLocked(protecting: hash)
+        _trimResidentLocked(protecting: hash, toBytes: retentionTarget)
         if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
             RuntimeDiagnostics.write(Data(
                 ("[vmlx][cache/resident] keep count=\(tokenCount) hash=\(hash.prefix(12)) bytes=\(bytes) "
@@ -939,7 +1126,8 @@ public final class DiskCache: @unchecked Sendable {
     private func completeWriteBehind(
         hash: String, finalURL: URL, tensors: [SafetensorsByteWriter.Tensor], tokenCount: Int,
         replayChunkSize: Int?, enforceQuota: Bool,
-        layout: [String], geometry: RecurrentGeometry, enqueued: Date, entry: InflightWrite
+        layout: [String], geometry: RecurrentGeometry, enqueued: Date, entry: InflightWrite,
+        blockPlan: DiskCacheBlockStore.WritePlan? = nil
     ) -> String? {
         if let delay = writeDelayForTesting { Thread.sleep(forTimeInterval: delay) }
         let start = Date()
@@ -962,7 +1150,22 @@ public final class DiskCache: @unchecked Sendable {
             case .notRegularFile, .failed:
                 throw DiskCacheIntegrityError.occupiedTemporaryName(tmp.lastPathComponent)
             }
-            let written = try SafetensorsByteWriter.write(tensors, metadata: ["format": "mlx"], to: tmp)
+            let written: Int
+            var writtenBlockSizes: [(hash: String, size: Int)] = []
+            if let blockPlan {
+                let blkOut = try Self.writeMissingBlocks(blockPlan.missingBlocks, blocksDir: blocksDir)
+                writtenBlockSizes = blkOut.sizes
+                let tailWritten = try SafetensorsByteWriter.write(
+                    blockPlan.tailTensors,
+                    metadata: [
+                        "format": "mlx",
+                        DiskCacheBlockStore.manifestMetadataKey: blockPlan.manifestJSON,
+                    ],
+                    to: tmp)
+                written = blkOut.writtenBytes + tailWritten
+            } else {
+                written = try SafetensorsByteWriter.write(tensors, metadata: ["format": "mlx"], to: tmp)
+            }
             Self.paceSimulatedWrite(bytes: written, since: start)
             guard Self.isCompleteSafetensors(url: tmp) else {
                 _ = Self.removeRegularFile(at: tmp)
@@ -1003,6 +1206,14 @@ public final class DiskCache: @unchecked Sendable {
                         failedIndexWrites += 1
                         outcome = "index-insert-failed"
                     } else {
+                        if let blockPlan {
+                            blockStoreHits += blockPlan.reusedBlockCount
+                            blockStoreWrites += blockPlan.missingBlocks.count
+                            _recordBlockRefsLocked(
+                                entryHash: hash,
+                                allBlockHashes: blockPlan.allBlockHashes,
+                                writtenBlockSizes: writtenBlockSizes)
+                        }
                         if let fingerprint = _fileFingerprint(url: finalURL), fingerprint.size > 0 {
                             validatedFiles[hash] = ValidatedRecord(
                                 file: fingerprint, layout: layout, recurrentGeometry: geometry)
@@ -1515,6 +1726,10 @@ public final class DiskCache: @unchecked Sendable {
             stores += 1
             storeSkips += 1
             _touchEntryLocked(hash: hash)
+            if let residentEntry = resident[hash], residentEntry.file == current {
+                residentClock &+= 1
+                residentEntry.lastUse = residentClock
+            }
             _claimOwnershipLocked(
                 hash: hash, chainId: chainId,
                 kind: rowKind)
@@ -1552,7 +1767,26 @@ public final class DiskCache: @unchecked Sendable {
         // non-finite is published or restored either way. The GPU screen here cost 417 ms at a
         // 130k-token Ornith 122B checkpoint (3.36 GB), on every turn's end and before every tool
         // call. Synchronous stores keep it.
-        let behindTensors = behind ? SafetensorsByteWriter.tensors(from: arrays) : nil
+        let blockPlan = DiskCacheBlockStore.planWrite(
+            tokens: tokens,
+            arrays: arrays,
+            blocksDir: blocksDir,
+            modelKey: modelKey,
+            mediaSalt: mediaSalt,
+            blockTokens: blockDeduplicationTokens,
+            blockExists: { [self] bHash, bURL in
+                _blockExistsAndValidLocked(blockHash: bHash, url: bURL)
+            })
+        let behindTensors: [SafetensorsByteWriter.Tensor]?
+        if behind {
+            if let blockPlan {
+                behindTensors = blockPlan.missingBlocks.flatMap(\.tensors) + blockPlan.tailTensors
+            } else {
+                behindTensors = SafetensorsByteWriter.tensors(from: arrays)
+            }
+        } else {
+            behindTensors = nil
+        }
         if behindTensors == nil {
             let nonFinite = Self.nonFiniteTensorNames(in: arrays)
             trace.mark("validation")
@@ -1571,7 +1805,7 @@ public final class DiskCache: @unchecked Sendable {
         }
         trace.mark("reuse-and-path-check")
         if behind, let tensors = behindTensors {
-            let bytes = tensors.reduce(0) { $0 + $1.byteCount }
+            let bytes = blockPlan?.totalNewBytes ?? tensors.reduce(0) { $0 + $1.byteCount }
             if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
                 // Payload shape of the handoff: strided = non-contiguous views written in place.
                 var strided = 0
@@ -1584,7 +1818,8 @@ public final class DiskCache: @unchecked Sendable {
                 }
                 RuntimeDiagnostics.write(Data(
                     ("[vmlx][cache/disk-write-behind] enqueue count=\(tokenCount) tensors=\(tensors.count) "
-                        + "strided=\(strided) stridedBytes=\(stridedBytes) bytes=\(bytes)\n").utf8))
+                        + "strided=\(strided) stridedBytes=\(stridedBytes) bytes=\(bytes) "
+                        + "blocks_reused=\(blockPlan?.reusedBlockCount ?? 0) blocks_new=\(blockPlan?.missingBlocks.count ?? 0)\n").utf8))
             }
             let geometry = Self.recurrentGeometry(arrays)
             let entry = InflightWrite(
@@ -1607,7 +1842,7 @@ public final class DiskCache: @unchecked Sendable {
                     hash: hash, finalURL: url, tensors: entry.tensors, tokenCount: tokenCount,
                     replayChunkSize: replayChunkSize,
                     enforceQuota: enforceQuota, layout: layout, geometry: geometry,
-                    enqueued: enqueued, entry: entry)
+                    enqueued: enqueued, entry: entry, blockPlan: blockPlan)
                 afterPublish?(finalizedChainId)
                 pendingWrites.leave()
             }
@@ -1631,10 +1866,25 @@ public final class DiskCache: @unchecked Sendable {
             case .notRegularFile, .failed:
                 throw DiskCacheIntegrityError.occupiedTemporaryName(url.lastPathComponent)
             }
-            try save(arrays: arrays, metadata: ["format": "mlx"], url: url)
+            var syncWrittenBlockSizes: [(hash: String, size: Int)] = []
+            let writtenBytesForPacing: Int
+            if let blockPlan {
+                let blkOut = try Self.writeMissingBlocks(blockPlan.missingBlocks, blocksDir: blocksDir)
+                syncWrittenBlockSizes = blkOut.sizes
+                let tailWritten = try SafetensorsByteWriter.write(
+                    blockPlan.tailTensors,
+                    metadata: [
+                        "format": "mlx",
+                        DiskCacheBlockStore.manifestMetadataKey: blockPlan.manifestJSON,
+                    ],
+                    to: url)
+                writtenBytesForPacing = blkOut.writtenBytes + tailWritten
+            } else {
+                try save(arrays: arrays, metadata: ["format": "mlx"], url: url)
+                writtenBytesForPacing = arrays.values.reduce(0) { $0 + $1.nbytes }
+            }
             synchronizeComputeStream()
-            Self.paceSimulatedWrite(
-                bytes: arrays.values.reduce(0) { $0 + $1.nbytes }, since: tEval)
+            Self.paceSimulatedWrite(bytes: writtenBytesForPacing, since: tEval)
             guard Self.isCompleteSafetensors(url: url) else {
                 _ = Self.removeRegularFile(at: url)
                 throw DiskCacheIntegrityError.incompleteWrite(finalURL.lastPathComponent)
@@ -1705,6 +1955,14 @@ public final class DiskCache: @unchecked Sendable {
                 return
             }
             trace.mark("index-insert")
+            if let blockPlan {
+                blockStoreHits += blockPlan.reusedBlockCount
+                blockStoreWrites += blockPlan.missingBlocks.count
+                _recordBlockRefsLocked(
+                    entryHash: hash,
+                    allBlockHashes: blockPlan.allBlockHashes,
+                    writtenBlockSizes: syncWrittenBlockSizes)
+            }
             if let fingerprint = _fileFingerprint(url: finalURL), fingerprint.size > 0 {
                 validatedFiles[hash] = ValidatedRecord(
                     file: fingerprint, layout: Self.payloadLayout(arrays),
@@ -2020,62 +2278,129 @@ public final class DiskCache: @unchecked Sendable {
         }
 
         do {
-            // Fail closed on a short file BEFORE the lazy map: the reader's
-            // short-read error never reaches the caller, so a truncated row
-            // would otherwise restore as zeros at a valid offset.
-            switch Self.inspectSafetensors(url: url) {
-            case .complete:
-                break
-            case .shortOrMalformed:
-                throw DiskCacheIntegrityError.incompleteFile(url.lastPathComponent)
-            case .unreadable(let code):
-                return _unreadablePayloadMissLocked(
-                    hash: hash, url: url, tokenCount: tokens.count,
-                    reason: String(cString: strerror(code)))
-            }
-            try loadFaultForTesting?(url)
-            Self.adviseReadAhead(url: url)
+            let fingerprint = _fileFingerprint(url: url)
+            let alreadyValidated =
+                fingerprint != nil && validatedFiles[hash]?.file == fingerprint
             let readStart = DispatchTime.now().uptimeNanoseconds
-            let (arrays, _) = try loadArraysAndMetadata(url: url)
-            // Materialize the payload HERE, on the CPU stream the loader put
-            // every tensor on, before anything on the GPU can depend on it.
-            // The loader returns lazy `Load` nodes (one `pread` each). Left
-            // lazy, the first GPU consumer — the finite screen below, then
-            // the engine's restore graph (`asType`, owned copies, SSM
-            // seating) evaluated as one `MLX.eval(cache)` — is encoded with
-            // a cross-stream wait on the read, so one Metal command buffer
-            // can wait on the disk read on a cold or contended volume.
-            // Materializing here removes that dependency wait; identifying
-            // the cause of a particular GPU watchdog event still requires
-            // a trace. This eval touches no GPU encoder (CPU primitives
-            // run on the CPU scheduler), costs the read the restore was
-            // about to do anyway, and leaves every array signaled, so the
-            // restore's buffers carry only their own kernels. The screen
-            // below already forced the floating-point tensors; this is a
-            // reordering plus the integer tensors, not a second read.
-            MLX.eval(Array(arrays.values))
+            let arrays: [String: MLXArray]
+            var screenedInReader = false
+
+            if SafetensorsByteWriter.fastReadEnabled && loadFaultForTesting == nil {
+                // Single-pass contiguous safetensors read with fused hot-cache SIMD NaN/Inf
+                // screening. Replaces 3 separate opens + 160–400 lazy MLX Load nodes + CPU-stream
+                // MLX.eval with one open + F_RDAHEAD + parallel contiguous pread into MLX buffers.
+                let skipKeys: Set<String> = [
+                    DFlash2PrefixContext.hiddenKey,
+                    DFlash2PrefixContext.metadataKey,
+                ]
+                do {
+                    let result = try SafetensorsByteWriter.read(
+                        from: url,
+                        screenNonFinite: !alreadyValidated,
+                        skipScreenKeys: skipKeys)
+                    if !result.nonFinite.isEmpty {
+                        refusedNonFiniteFetches += 1
+                        throw DiskCacheIntegrityError.nonFinitePayload(
+                            result.nonFinite.joined(separator: ","))
+                    }
+                    if let blockResult = try DiskCacheBlockStore.reassembleIfBlockBacked(
+                        entryArrays: result.arrays,
+                        metadata: result.metadata,
+                        blocksDir: blocksDir,
+                        screenNonFinite: !alreadyValidated,
+                        skipScreenKeys: skipKeys)
+                    {
+                        if !blockResult.nonFinite.isEmpty {
+                            refusedNonFiniteFetches += 1
+                            throw DiskCacheIntegrityError.nonFinitePayload(
+                                blockResult.nonFinite.joined(separator: ","))
+                        }
+                        arrays = blockResult.arrays
+                    } else {
+                        arrays = result.arrays
+                    }
+                    screenedInReader = !alreadyValidated
+                } catch SafetensorsByteWriter.ReadError.unsupportedDType {
+                    // Rare dtype (e.g. complex64): fall back cleanly to MLX loader.
+                    Self.adviseReadAhead(url: url)
+                    let (loaded, meta) = try loadArraysAndMetadata(url: url)
+                    MLX.eval(Array(loaded.values))
+                    if let blockResult = try DiskCacheBlockStore.reassembleIfBlockBacked(
+                        entryArrays: loaded,
+                        metadata: meta,
+                        blocksDir: blocksDir,
+                        screenNonFinite: false,
+                        skipScreenKeys: skipKeys)
+                    {
+                        arrays = blockResult.arrays
+                    } else {
+                        arrays = loaded
+                    }
+                } catch SafetensorsByteWriter.ReadError.openFailed(let code) {
+                    return _unreadablePayloadMissLocked(
+                        hash: hash, url: url, tokenCount: tokens.count,
+                        reason: String(cString: strerror(code)))
+                } catch SafetensorsByteWriter.ReadError.ioError(let code) {
+                    return _unreadablePayloadMissLocked(
+                        hash: hash, url: url, tokenCount: tokens.count,
+                        reason: String(cString: strerror(code)))
+                }
+            } else {
+                // Fail closed on a short file BEFORE the lazy map: the reader's
+                // short-read error never reaches the caller, so a truncated row
+                // would otherwise restore as zeros at a valid offset.
+                switch Self.inspectSafetensors(url: url) {
+                case .complete:
+                    break
+                case .shortOrMalformed:
+                    throw DiskCacheIntegrityError.incompleteFile(url.lastPathComponent)
+                case .unreadable(let code):
+                    return _unreadablePayloadMissLocked(
+                        hash: hash, url: url, tokenCount: tokens.count,
+                        reason: String(cString: strerror(code)))
+                }
+                try loadFaultForTesting?(url)
+                Self.adviseReadAhead(url: url)
+                let (loaded, meta) = try loadArraysAndMetadata(url: url)
+                MLX.eval(Array(loaded.values))
+                if let blockResult = try DiskCacheBlockStore.reassembleIfBlockBacked(
+                    entryArrays: loaded,
+                    metadata: meta,
+                    blocksDir: blocksDir,
+                    screenNonFinite: false,
+                    skipScreenKeys: [
+                        DFlash2PrefixContext.hiddenKey,
+                        DFlash2PrefixContext.metadataKey,
+                    ])
+                {
+                    arrays = blockResult.arrays
+                } else {
+                    arrays = loaded
+                }
+            }
             let readMs = Double(DispatchTime.now().uptimeNanoseconds - readStart) / 1_000_000
-            // A record written before the store-side check (or by a build that
-            // computed NaN) must never be restored: it is removed on first touch
-            // so an installed user recovers on the next prefill without clearing
-            // anything by hand.
-            // Optional drafter conditioning is screened by its consumer before
-            // use. Corruption there must not discard independently valid target
-            // state. Required tensors retain the same finite-value gate; stores
-            // still screen the entire payload before publishing it.
-            let targetArrays = arrays.filter {
-                $0.key != DFlash2PrefixContext.hiddenKey
-                    && $0.key != DFlash2PrefixContext.metadataKey
+            if !alreadyValidated && !screenedInReader {
+                let targetArrays = arrays.filter {
+                    $0.key != DFlash2PrefixContext.hiddenKey
+                        && $0.key != DFlash2PrefixContext.metadataKey
+                }
+                let nonFinite: [String]
+                if let hostTensors = SafetensorsByteWriter.tensors(from: targetArrays) {
+                    nonFinite = SafetensorsByteWriter.nonFiniteTensorNames(hostTensors)
+                } else {
+                    nonFinite = Self.nonFiniteTensorNames(in: targetArrays)
+                }
+                if !nonFinite.isEmpty {
+                    refusedNonFiniteFetches += 1
+                    throw DiskCacheIntegrityError.nonFinitePayload(nonFinite.joined(separator: ","))
+                }
             }
-            let nonFinite = Self.nonFiniteTensorNames(in: targetArrays)
-            if !nonFinite.isEmpty {
-                refusedNonFiniteFetches += 1
-                throw DiskCacheIntegrityError.nonFinitePayload(nonFinite.joined(separator: ","))
-            }
-            if let fingerprint = _fileFingerprint(url: url), fingerprint.size > 0 {
-                validatedFiles[hash] = ValidatedRecord(
-                    file: fingerprint, layout: Self.payloadLayout(arrays),
-                    recurrentGeometry: Self.recurrentGeometry(arrays))
+            if let fingerprint, fingerprint.size > 0 {
+                if !alreadyValidated {
+                    validatedFiles[hash] = ValidatedRecord(
+                        file: fingerprint, layout: Self.payloadLayout(arrays),
+                        recurrentGeometry: Self.recurrentGeometry(arrays))
+                }
                 // Read and screened once: the next turn of this chat takes it from RAM.
                 _retainResidentLocked(hash: hash, arrays: arrays, tokenCount: tokens.count, file: fingerprint)
             }
@@ -2144,6 +2469,12 @@ public final class DiskCache: @unchecked Sendable {
     private static func isPositiveCorruption(_ error: Error, url: URL) -> Bool {
         switch error {
         case DiskCacheIntegrityError.incompleteFile, DiskCacheIntegrityError.nonFinitePayload:
+            return true
+        case SafetensorsByteWriter.ReadError.openFailed, SafetensorsByteWriter.ReadError.ioError:
+            return false
+        case SafetensorsByteWriter.ReadError.truncated,
+            SafetensorsByteWriter.ReadError.malformedHeader,
+            SafetensorsByteWriter.ReadError.offsetOutOfBounds:
             return true
         default:
             if "\(error)".contains(loaderCouldNotOpenMarker) { return false }
@@ -3740,6 +4071,12 @@ public final class DiskCache: @unchecked Sendable {
         // companion store clears or evicts it.
         if indexHasV2Columns {
             _runLocked(Self.moveLinkedCompanionsToLegacySQL + " WHERE companion_key IS NOT NULL")
+            _runLocked("DELETE FROM kv_block_refs")
+            _runLocked("DELETE FROM kv_blocks")
+        }
+        validatedBlocks.removeAll()
+        if FileManager.default.fileExists(atPath: blocksDir.path) {
+            try? FileManager.default.removeItem(at: blocksDir)
         }
         executeSQL("DELETE FROM cache_entries")
 
@@ -4679,7 +5016,7 @@ public final class DiskCache: @unchecked Sendable {
             _queryLocked("SELECT \(_usageSQLLocked("file_size")), COUNT(*) FROM cache_entries") {
                 stmt in
                 usage = (
-                    IndexedBytes.asInt(_indexedBytesLocked(stmt, 0)),
+                    IndexedBytes.asInt(IndexedBytes.sum(_indexedBytesLocked(stmt, 0), _blockPayloadBytesLocked())),
                     max(0, Int(sqlite3_column_int64(stmt, 1))))
             }
             return usage
@@ -4895,6 +5232,7 @@ public final class DiskCache: @unchecked Sendable {
             }
         }
         _runLocked("DELETE FROM cache_entries WHERE hash = ?", [.text(hash)])
+        _releaseBlockRefsForEntryLocked(hash: hash)
     }
 
     /// Evict entries until the total cache size is under `maxSizeBytes`:
@@ -4924,7 +5262,7 @@ public final class DiskCache: @unchecked Sendable {
         let indexedBytes = _countingAgainIfClampingBecameNecessary { () -> Int64 in
             var bytes: Int64 = 0
             _queryLocked("SELECT \(_usageSQLLocked("file_size")) FROM cache_entries") { stmt in
-                bytes = _indexedBytesLocked(stmt, 0)
+                bytes = IndexedBytes.sum(_indexedBytesLocked(stmt, 0), _blockPayloadBytesLocked())
             }
             return bytes
         }

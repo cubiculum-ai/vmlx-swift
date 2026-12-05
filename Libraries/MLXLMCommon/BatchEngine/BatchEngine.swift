@@ -434,6 +434,12 @@ public actor BatchEngine {
             includeUnknownToken: true)
         self.stopTokenIDs = resolvedStops.tokenIDs
         self.defaultStopStrings = resolvedStops.textStopStrings
+        if effectiveMaxBatchSize >= 8 {
+            // Install zero-weight-copy NAX `LaneQMM` (M5+) or zero-SBt `Metal3LaneQMM` (M1-M4)
+            // upfront at engine init instead of stalling an active decode step mid-stream.
+            // At B < 8 the wrappers pass directly through to MLX QMV with zero overhead.
+            LaneQMM.installForSpeculativeOrBatchedTarget(context.model)
+        }
         if effectiveMaxBatchSize != maxBatchSize {
             Self.logger.info(
                 "Clamped requested maxBatchSize=\(maxBatchSize, privacy: .public) to architecture limit=\(effectiveMaxBatchSize, privacy: .public) model=\(context.configuration.name, privacy: .public)"
@@ -498,6 +504,7 @@ public actor BatchEngine {
         }
 
         var parameters = parameters
+        parameters.applyRecommendedPrefillStepSize(for: context.model)
         if parameters.jsonSchema != nil {
             do {
                 try validateStructuredOutputRequest(
@@ -617,6 +624,7 @@ public actor BatchEngine {
         }
 
         var parameters = parameters
+        parameters.applyRecommendedPrefillStepSize(for: context.model)
         if parameters.jsonSchema != nil {
             do {
                 try validateStructuredOutputRequest(
@@ -1620,6 +1628,7 @@ public actor BatchEngine {
         // Check active slots
         if let idx = activeSlots.firstIndex(where: { $0.id == id }) {
             var slot = activeSlots[idx]
+            slot.pendingOutputToken = nil
             finishSlot(&slot, reason: .cancelled)
             slot.isFinished = true
             activeSlots[idx] = slot
@@ -1652,6 +1661,15 @@ public actor BatchEngine {
 
         if let idx = activeSlots.firstIndex(where: { $0.id == id }) {
             var slot = activeSlots[idx]
+            if slot.pendingOutputToken != nil {
+                slot.pendingOutputToken = nil
+                let expected = slot.cachePromptTokenIds.count + slot.generatedTokenIds.count
+                if canTrimPromptCache(slot.cache) {
+                    for layer in slot.cache where layer.offset > expected {
+                        _ = layer.trim(layer.offset - expected)
+                    }
+                }
+            }
             finishSlot(&slot, reason: .stop)
             slot.isFinished = true
             activeSlots[idx] = slot
@@ -2073,20 +2091,39 @@ public actor BatchEngine {
         }
     }
 
+    /// Runtime switch for chunked prefill interleaving when decode slots are already active.
+    /// Default ON; set `VMLX_BATCH_CHUNKED_PREFILL=0` to revert to blocking whole-prompt prefill.
+    private static let chunkedPrefillInterleavingEnabled: Bool = {
+        ProcessInfo.processInfo.environment["VMLX_BATCH_CHUNKED_PREFILL"] != "0"
+    }()
+
     /// Run one scheduling step: prefill pending slots, then batch-decode active slots.
     private func step() {
         // Keep MLX's scheduling limit above the slots' resident working set (`SchedulingMemoryFloor`).
         SchedulingMemoryFloor.observe()
-        // Phase 1: Process one prefill chunk per slot that's still prefilling.
-        // Prefill is done sequentially per slot (each chunk is large, batching
-        // prefill chunks of different lengths wastes compute on padding).
+        // Phase 1: Process prefill for pending slots. When decode slots are already active,
+        // interleave at most one `prefillStepSize` chunk per scheduler tick so newly arriving
+        // long prompts never stall in-flight decode streams for seconds.
+        let hadActiveDecodeSlots = activeSlots.contains {
+            $0.phase == .decode && !$0.isFinished
+        }
+        var ranInterleavedPrefillChunk = false
         for i in activeSlots.indices where activeSlots[i].phase == .prefill {
+            if hadActiveDecodeSlots, ranInterleavedPrefillChunk {
+                break
+            }
             do {
                 try withError { error in
-                    try stepPrefill(slotIndex: i, error: error)
+                    try stepPrefill(
+                        slotIndex: i,
+                        interleaveWithActiveDecode: hadActiveDecodeSlots,
+                        error: error)
                 }
             } catch {
                 failSlotsAfterMLXError([i], message: error.localizedDescription)
+            }
+            if activeSlots[i].phase == .prefill && !activeSlots[i].isFinished {
+                ranInterleavedPrefillChunk = true
             }
         }
 
@@ -2120,8 +2157,22 @@ public actor BatchEngine {
     ///   and full prompt processing including multimodal fusion
     ///
     /// After prefill, samples the first decode token and transitions the slot to `.decode`.
-    private func stepPrefill(slotIndex: Int, error: ErrorBox) throws {
+    private func stepPrefill(
+        slotIndex: Int,
+        interleaveWithActiveDecode: Bool = false,
+        error: ErrorBox
+    ) throws {
         var slot = activeSlots[slotIndex]
+        if slot.prefillCacheLookupDone {
+            let remainingInput = slot.pendingPrefillInput ?? slot.originalInput
+            try stepPrefillAfterCacheLookup(
+                slotIndex: slotIndex,
+                inputForPrepare: remainingInput,
+                slot: slot,
+                interleaveWithActiveDecode: interleaveWithActiveDecode,
+                error: error)
+            return
+        }
         let totalPromptUnits = max(0, slot.promptTokenCount)
         slot.continuation.yield(.prefillProgress(PrefillProgress(
             stage: .cacheLookup,
@@ -2170,8 +2221,21 @@ public actor BatchEngine {
                 }
             }
             guard !slot.originalInput.requiresPostPrepareCacheKey || usesPostPrepareAlias else {
+                slot.prefillCacheLookupDone = true
+                slot.pendingPrefillInput = inputForPrepare
+                slot.canonicalPrefillStart = slot.cache.allSatisfy { $0.offset == 0 }
+                    && inputForPrepare.text.tokens.size == slot.cachePromptTokenIds.count
+                let reserveUntil = slot.cachePromptTokenIds.count
+                for layer in slot.cache {
+                    (layer as? KVCacheSimple)?.reserveRows(until: reserveUntil)
+                }
                 activeSlots[slotIndex] = slot
-                return try stepPrefillAfterCacheLookup(slotIndex: slotIndex, inputForPrepare: inputForPrepare, error: error)
+                return try stepPrefillAfterCacheLookup(
+                    slotIndex: slotIndex,
+                    inputForPrepare: inputForPrepare,
+                    slot: slot,
+                    interleaveWithActiveDecode: interleaveWithActiveDecode,
+                    error: error)
             }
             let requiresDiskBackedRestore = cacheRequiresDiskBackedCoordinatorRestore(slot.cache)
             // Per-boundary salts, in the token space this lookup probes.
@@ -2549,7 +2613,21 @@ public actor BatchEngine {
             }
         }
 
-        try stepPrefillAfterCacheLookup(slotIndex: slotIndex, inputForPrepare: inputForPrepare, slot: slot, error: error)
+        slot.prefillCacheLookupDone = true
+        slot.pendingPrefillInput = inputForPrepare
+        slot.canonicalPrefillStart = slot.cache.allSatisfy { $0.offset == 0 }
+            && inputForPrepare.text.tokens.size == slot.cachePromptTokenIds.count
+        let reserveUntil = slot.cachePromptTokenIds.count
+        for layer in slot.cache {
+            (layer as? KVCacheSimple)?.reserveRows(until: reserveUntil)
+        }
+        activeSlots[slotIndex] = slot
+        try stepPrefillAfterCacheLookup(
+            slotIndex: slotIndex,
+            inputForPrepare: inputForPrepare,
+            slot: slot,
+            interleaveWithActiveDecode: interleaveWithActiveDecode,
+            error: error)
     }
 
     /// Split the still-unprocessed prompt immediately before its final token.
@@ -2629,7 +2707,7 @@ public actor BatchEngine {
     private func canDeferAppendOnlyCheckpoint(_ slot: BatchSlot) -> Bool {
         slot.parameters.kvBits == nil && slot.parameters.kvMode == .none
             && (!slot.parameters.enableCompiledBatchDecode || compiledDecodeDeniedForModel)
-            && cacheCoordinator?.pagedCache == nil
+            && cacheCoordinator?.usesPagedTier != true
             && cacheCoordinator?.isHybrid == false
     }
 
@@ -2672,6 +2750,7 @@ public actor BatchEngine {
         slotIndex: Int,
         inputForPrepare: LMInput,
         slot initialSlot: BatchSlot? = nil,
+        interleaveWithActiveDecode: Bool = false,
         error: ErrorBox
     ) throws {
         var slot = initialSlot ?? activeSlots[slotIndex]
@@ -2681,14 +2760,111 @@ public actor BatchEngine {
         // Alignment after preparation does not prove that a warm restore used
         // the same partition as cold prefill. Only a genuinely cold start can
         // mint durable canonical checkpoint provenance here.
-        let canonicalPrefillStart = slot.cache.allSatisfy { $0.offset == 0 }
-            && inputForPrepare.text.tokens.size == slot.cachePromptTokenIds.count
+        let canonicalPrefillStart = slot.canonicalPrefillStart
 
         let totalPromptUnits = max(0, slot.promptTokenCount)
         let remainingPromptUnits = max(0, inputForPrepare.text.tokens.size)
+        let completedBeforePrefill = max(0, totalPromptUnits - remainingPromptUnits)
+
+        // Compute hybrid strip boundary up front so interleaved chunked prefill never
+        // steps past the exact boundary checkpoint.
+        let hybridBoundarySplit: Int? = {
+            guard cacheCoordinator?.isHybrid == true,
+                cacheCoordinator?.canPersistBoundaries == true,
+                slot.originalInput.cachePromptIntent != .auxiliary,
+                !inputForPrepare.hasMediaContent,
+                !slot.originalInput.requiresPostPrepareCacheKey,
+                slot.diskSeedSnapshot == nil
+            else { return nil }
+            let fullLen = slot.cachePromptTokenIds.count
+            let remainingLen = inputForPrepare.text.tokens.size
+            let processed = fullLen - remainingLen
+            guard processed >= 0 else { return nil }
+            guard
+                let boundary = TokenIterator.hybridStripBoundaryIndex(
+                    coordinator: cacheCoordinator,
+                    promptTokenIds: slot.cachePromptTokenIds,
+                    input: slot.originalInput,
+                    cache: slot.cache),
+                boundary > processed
+            else { return nil }
+            let split = boundary - processed
+            return (split > 0 && split < remainingLen) ? split : nil
+        }()
+
+        // Chunked prefill interleaving: when decode slots are already active and this
+        // plain-text prompt has more than one chunk remaining, advance exactly one
+        // `prefillStepSize` chunk and yield back to the scheduler so active decode slots
+        // continue emitting tokens without multi-second stalls.
+        if interleaveWithActiveDecode, Self.chunkedPrefillInterleavingEnabled,
+            !slot.originalInput.hasMediaContent, !inputForPrepare.hasMediaContent,
+            !slot.originalInput.requiresPostPrepareCacheKey,
+            inputForPrepare.text.mask == nil, slot.originalInput.text.mask == nil,
+            slot.alignedPrefillPlan == nil, slot.diskSeedSnapshot == nil
+        {
+            let stepSize = max(1, slot.prefillStepSize)
+            let maxBeforeFinal = remainingPromptUnits - 1
+            let maxBeforeHybrid = hybridBoundarySplit.map { max(0, $0 - 1) } ?? maxBeforeFinal
+            let maxInterleaveEnd = min(maxBeforeFinal, maxBeforeHybrid)
+            if remainingPromptUnits > stepSize + 1, maxInterleaveEnd > 0 {
+                let chunkLen = min(stepSize, maxInterleaveEnd)
+                if let split = splitPrefillInput(inputForPrepare, at: chunkLen),
+                    let head = split.head
+                {
+                    if completedBeforePrefill == 0 {
+                        slot.continuation.yield(.prefillProgress(PrefillProgress(
+                            stage: .prefill,
+                            completedUnitCount: 0,
+                            totalUnitCount: totalPromptUnits,
+                            detail: "chunked")))
+                    }
+                    do {
+                        try withError { innerError in
+                            let prepared = try context.model.prepare(
+                                head,
+                                cache: slot.cache,
+                                windowSize: chunkLen)
+                            try innerError.check()
+                            if case .tokens(let remainingChunk) = prepared {
+                                _ = context.model(
+                                    remainingChunk[text: .newAxis],
+                                    cache: slot.cache,
+                                    state: nil)
+                                try innerError.check()
+                            }
+                            MLX.eval(slot.cache)
+                            try innerError.check()
+                        }
+                    } catch {
+                        finishSlot(
+                            &slot, reason: .cancelled,
+                            generationFailure: error is CancellationError
+                                ? nil
+                                : GenerationFailure(
+                                    stage: .preparation,
+                                    cause: error.localizedDescription))
+                        slot.isFinished = true
+                        slot.pendingPrefillInput = nil
+                        activeSlots[slotIndex] = slot
+                        return
+                    }
+                    Memory.clearCache()
+                    slot.pendingPrefillInput = split.tail
+                    let completedNow = max(0, totalPromptUnits - split.tail.text.tokens.size)
+                    slot.continuation.yield(.prefillProgress(PrefillProgress(
+                        stage: .prefill,
+                        completedUnitCount: completedNow,
+                        totalUnitCount: totalPromptUnits,
+                        detail: "chunked")))
+                    activeSlots[slotIndex] = slot
+                    return
+                }
+            }
+        }
+
         slot.continuation.yield(.prefillProgress(PrefillProgress(
             stage: .prefill,
-            completedUnitCount: max(0, totalPromptUnits - remainingPromptUnits),
+            completedUnitCount: completedBeforePrefill,
             totalUnitCount: totalPromptUnits,
             detail: "running")))
 
@@ -2703,7 +2879,6 @@ public actor BatchEngine {
         let firstToken: MLXArray
         do {
             let prepareResult = try withError { error in
-                let completedBeforePrefill = max(0, totalPromptUnits - remainingPromptUnits)
                 let progressAccumulator = PrefillProgressAccumulator(
                     continuation: slot.continuation,
                     completedBeforePrefill: completedBeforePrefill,
@@ -2770,47 +2945,6 @@ public actor BatchEngine {
                             windowSize: slot.prefillStepSize)
                     }
 
-                    // Hybrid-SSM strip-boundary capture during prefill (§440 /
-                    // Python #109). The post-answer store needs GDN companion
-                    // state at the turn-start strip boundary, and recurrent state
-                    // cannot rewind — so without a checkpoint captured HERE, the
-                    // store path replays the whole prompt after the answer
-                    // finishes. Measured on a 13,823-token growing turn: ~18-22s
-                    // of post-answer re-derive with the stream still open, which
-                    // presented as "decode collapsed to 1-6 tok/s" until the wall
-                    // was decomposed. Splitting the prefill at the boundary and
-                    // capturing the live state makes the turn's own forward pass
-                    // the only forward pass.
-                    // A validated media restore leaves the historical payload in
-                    // originalInput while the prepared suffix can be text-only.
-                    // Only split that suffix; post-prepare cache keys still need
-                    // their existing model-specific preparation path.
-                    let hybridBoundarySplit: Int? = {
-                        guard cacheCoordinator?.isHybrid == true,
-                            cacheCoordinator?.canPersistBoundaries == true,
-                            slot.originalInput.cachePromptIntent != .auxiliary,
-                            !inputForPrepare.hasMediaContent,
-                            !slot.originalInput.requiresPostPrepareCacheKey,
-                            slot.diskSeedSnapshot == nil
-                        else { return nil }
-                        let fullLen = slot.cachePromptTokenIds.count
-                        let remainingLen = inputForPrepare.text.tokens.size
-                        let processed = fullLen - remainingLen
-                        guard processed >= 0 else { return nil }
-                        // Capture the same boundary finalization will publish.
-                        // Media processors can omit canonical history counts;
-                        // the existing template suffix still proves that target.
-                        guard
-                            let boundary = TokenIterator.hybridStripBoundaryIndex(
-                                coordinator: cacheCoordinator,
-                                promptTokenIds: slot.cachePromptTokenIds,
-                                input: slot.originalInput,
-                                cache: slot.cache),
-                            boundary > processed
-                        else { return nil }
-                        let split = boundary - processed
-                        return (split > 0 && split < remainingLen) ? split : nil
-                    }()
                     // The store path derives companion state at BOTH the strip
                     // boundary and its N-1 sibling (the boundary set mirrors the
                     // KV N-1 restore pattern), so capture both: pause one token
@@ -3013,6 +3147,7 @@ public actor BatchEngine {
         try error.check()
 
         slot.phase = .decode
+        slot.pendingPrefillInput = nil
         slot.decodeStartTime = Date()
         slot.pendingTokens = MLXArray([Int32]()) // clear
 
@@ -3386,6 +3521,50 @@ public actor BatchEngine {
         }
     }
 
+    private static let batchDoubleBufferEnabled: Bool =
+        RuntimeEnvironment.value("VMLX_BATCH_DOUBLE_BUFFER") != "0"
+
+    private func slotSupportsDoubleBuffer(_ slot: BatchSlot) -> Bool {
+        Self.batchDoubleBufferEnabled
+            && slot.parameters.jsonSchema == nil
+            && slot.nanTrace == nil
+            && slot.compiledForward == nil
+    }
+
+    /// Retire one materialized token ID for `slot`, handling stop tokens, maxTokens, and cache trim.
+    private func retireDecodedToken(
+        _ tokenID: Int,
+        slot: inout BatchSlot,
+        speculativelyForwardedOneExtra: Bool
+    ) {
+        if stopTokenIDs.contains(tokenID) {
+            if speculativelyForwardedOneExtra {
+                if canTrimPromptCache(slot.cache) {
+                    for layer in slot.cache { _ = layer.trim(1) }
+                } else {
+                    slot.forwardedEOSTokenID = tokenID
+                }
+            }
+            slot.pendingOutputToken = nil
+            finishSlot(&slot, reason: .stop)
+            slot.isFinished = true
+            return
+        }
+
+        slot.continuation.yield(.token(tokenID))
+        slot.generatedTokenCount += 1
+        slot.generatedTokenIds.append(tokenID)
+
+        if let maxTokens = slot.maxTokens, slot.generatedTokenCount >= maxTokens {
+            if speculativelyForwardedOneExtra, canTrimPromptCache(slot.cache) {
+                for layer in slot.cache { _ = layer.trim(1) }
+            }
+            slot.pendingOutputToken = nil
+            finishSlot(&slot, reason: .length)
+            slot.isFinished = true
+        }
+    }
+
     private func stepBatchDecode(slotIndices: [Int], error: ErrorBox) throws {
         if slotIndices.count > 1 {
             let grouped = decodeCompatibilityGroups(slotIndices: slotIndices)
@@ -3413,26 +3592,50 @@ public actor BatchEngine {
             return
         }
 
-        // Defensive filter: drop any slot whose `nextToken` is nil
-        // instead of force-unwrapping. The caller already filters on
-        // `phase == .decode && !isFinished`, so this path SHOULD never
-        // surface a nil — but a future regression (new stepPrefill
-        // branch that transitions to .decode without setting
-        // nextToken, cancel race, etc.) would crash the whole engine
-        // instead of dropping one slot. Log when it happens so the
-        // invariant violation is observable, not silent.
-        let liveIndices = slotIndices.compactMap { idx -> (Int, MLXArray)? in
-            if let tok = self.activeSlots[idx].nextToken {
-                return (idx, tok)
+        // Pre-retire any double-buffered slot whose pending token is its final maxTokens budget
+        // so we never run a wasted speculative forward past `maxTokens`.
+        var readySlotIndices: [Int] = []
+        readySlotIndices.reserveCapacity(slotIndices.count)
+        for idx in slotIndices {
+            var slot = activeSlots[idx]
+            if let pending = slot.pendingOutputToken,
+                let maxTokens = slot.maxTokens,
+                slot.generatedTokenCount + 1 >= maxTokens
+            {
+                let tokenID = pending.item(Int.self)
+                try error.check()
+                slot.pendingOutputToken = nil
+                maybeCompressSlotCache(&slot)
+                try error.check()
+                retireDecodedToken(tokenID, slot: &slot, speculativelyForwardedOneExtra: false)
+                activeSlots[idx] = slot
+                if slot.isFinished { continue }
+            }
+            readySlotIndices.append(idx)
+        }
+        guard !readySlotIndices.isEmpty else { return }
+
+        // Defensive filter: drop any slot whose input token is nil instead of force-unwrapping.
+        let liveEntries = readySlotIndices.compactMap { idx -> (Int, MLXArray, MLXArray?)? in
+            let slot = self.activeSlots[idx]
+            if let pending = slot.pendingOutputToken {
+                return (idx, pending, pending)
+            }
+            if let tok = slot.nextToken {
+                return (idx, tok, nil)
             }
             Self.logger.error(
-                "Slot \(self.activeSlots[idx].id.description, privacy: .public): nil nextToken in stepBatchDecode — dropping from batch"
+                "Slot \(slot.id.description, privacy: .public): nil nextToken in stepBatchDecode — dropping from batch"
             )
             return nil
         }
-        guard !liveIndices.isEmpty else { return }
-        let slotIndices = liveIndices.map { $0.0 }
-        let tokenArrays = liveIndices.map { $0.1 }
+        if liveEntries.count >= 8 {
+            LaneQMM.installForSpeculativeOrBatchedTarget(context.model)
+        }
+        guard !liveEntries.isEmpty else { return }
+        let slotIndices = liveEntries.map { $0.0 }
+        let tokenArrays = liveEntries.map { $0.1 }
+        let prevPendingTokens = liveEntries.map { $0.2 }
         let B = slotIndices.count
 
         // Build batched input: [B, 1]
@@ -3480,7 +3683,7 @@ public actor BatchEngine {
             }
         }
 
-        // Run batched forward pass
+        // Run batched forward pass for step k
         let result = context.model(
             LMInput.Text(tokens: batchTokens),
             cache: layerCaches,
@@ -3489,17 +3692,7 @@ public actor BatchEngine {
         try error.check()
         // result.logits shape: [B, 1, vocabSize]
 
-        // Async-eval the logits so GPU work kicks off while we do the
-        // Swift-side bookkeeping below. We MUST still materialize
-        // `tokenID` via `.item(Int.self)` for the EOS check (forces a
-        // sync point), but by that time the forward has already been
-        // in flight — saving the serialized `eval` → wait → sample
-        // path that cost ~15% decode tok/s on hybrid-SSM 35B-A3B. This
-        // mirrors `TokenIterator.next()`'s `asyncEval(token)` pattern.
-        asyncEval(result.logits)
-        try error.check()
-
-        // Split SSM states back to per-sequence caches
+        // Split SSM states back to per-sequence caches before sampling/asyncEval.
         for batchAC in batchArraysCaches {
             batchAC.splitBack()
         }
@@ -3507,12 +3700,8 @@ public actor BatchEngine {
             batchCL.splitBack()
         }
 
-        // Sample per sequence (lazy MLXArrays), then asyncEval the
-        // whole batch of sampled tokens so the GPU sampling work
-        // runs concurrently with the Swift-side bookkeeping below.
-        // Mirrors `TokenIterator.next()`'s `asyncEval(token)` idiom
-        // which is what gave the non-batch path its +15% edge on
-        // 35B-A3B models.
+        // Sample per sequence (lazy MLXArrays), then asyncEval the whole batch so step k
+        // executes asynchronously on the GPU WHILE we retire step k-1's pending tokens on CPU.
         var sampledTokens: [MLXArray?] = []
         sampledTokens.reserveCapacity(slotIndices.count)
         for (batchIdx, slotIdx) in slotIndices.enumerated() {
@@ -3526,41 +3715,37 @@ public actor BatchEngine {
         if !validSampledTokens.isEmpty { asyncEval(validSampledTokens) }
         try error.check()
 
-        // Sample per sequence and route results
+        // Retire previous step's pending token (while step k runs on GPU), then either queue
+        // step k's sampled token as the next pending output (double-buffered) or retire it now.
         for (batchIdx, slotIdx) in slotIndices.enumerated() {
             var slot = activeSlots[slotIdx]
-            guard let token = sampledTokens[batchIdx] else { continue }
-            // `.item(Int.self)` forces eval of the sampled-token op.
-            // GPU is already running (kicked off by asyncEval above
-            // of both the logits and the sampled tokens) — this wait
-            // is much shorter than a synchronous eval + sample chain.
-            let tokenID = token.item(Int.self)
-            try error.check()
+            guard !slot.isFinished else { continue }
+            guard let newToken = sampledTokens[batchIdx] else { continue }
 
-            // Stage 0: per-step KV-quant compression hook. For slots with
-            // short prompts that were below the TQ minimum threshold at
-            // prefill end, this catches the threshold crossing during decode.
-            // Slots already in TurboQuant phase short-circuit via the internal
-            // `cache.contains(where: { $0 is TurboQuantKVCache })` guard, so
-            // this is a cheap no-op once compressed.
+            if let prevPending = prevPendingTokens[batchIdx] {
+                let prevID = prevPending.item(Int.self)
+                try error.check()
+                retireDecodedToken(prevID, slot: &slot, speculativelyForwardedOneExtra: true)
+                if slot.isFinished {
+                    activeSlots[slotIdx] = slot
+                    continue
+                }
+            }
+
             maybeCompressSlotCache(&slot)
             try error.check()
 
-            // Check stop conditions BEFORE yielding — don't emit EOS tokens to callers.
-            // This matches TokenIterator behavior where the stop token is never surfaced.
-            if stopTokenIDs.contains(tokenID) {
-                finishSlot(&slot, reason: .stop)
-                slot.isFinished = true
+            let canDeferNewToken = slotSupportsDoubleBuffer(slot)
+                && (slot.maxTokens == nil || slot.generatedTokenCount + 1 < slot.maxTokens!)
+            if canDeferNewToken {
+                slot.pendingOutputToken = newToken
+                slot.nextToken = newToken
             } else {
-                slot.continuation.yield(.token(tokenID))
-                slot.generatedTokenCount += 1
-                slot.generatedTokenIds.append(tokenID)
-                slot.nextToken = token
-
-                if let maxTokens = slot.maxTokens, slot.generatedTokenCount >= maxTokens {
-                    finishSlot(&slot, reason: .length)
-                    slot.isFinished = true
-                }
+                let tokenID = newToken.item(Int.self)
+                try error.check()
+                slot.pendingOutputToken = nil
+                slot.nextToken = newToken
+                retireDecodedToken(tokenID, slot: &slot, speculativelyForwardedOneExtra: false)
             }
 
             activeSlots[slotIdx] = slot
@@ -3578,7 +3763,14 @@ public actor BatchEngine {
         var orderedKeys: [String] = []
         var groups: [String: [Int]] = [:]
         for index in slotIndices {
-            let key = decodeCompatibilityKey(for: activeSlots[index])
+            let key: String
+            if let cached = activeSlots[index].cachedCompatibilityKey {
+                key = cached
+            } else {
+                let computed = decodeCompatibilityKey(for: activeSlots[index])
+                activeSlots[index].cachedCompatibilityKey = computed
+                key = computed
+            }
             if groups[key] == nil {
                 orderedKeys.append(key)
                 groups[key] = []
@@ -3615,6 +3807,9 @@ public actor BatchEngine {
     }
 
     private func maybeCompressSlotCache(_ slot: inout BatchSlot) {
+        if case .none = slot.parameters.kvMode, slot.parameters.kvBits == nil {
+            return
+        }
         let hadTQ = ModelCacheTopologySnapshot(cache: slot.cache, cacheComputationIdentity: context.model.cacheComputationIdentity).turboQuantKVLayerCount > 0
         let before = hadTQ ? nil : ModelCacheTopologySnapshot(cache: slot.cache, cacheComputationIdentity: context.model.cacheComputationIdentity)
         BatchQuantize.maybeCompress(
@@ -3623,6 +3818,7 @@ public actor BatchEngine {
         )
         let hasTQ = ModelCacheTopologySnapshot(cache: slot.cache, cacheComputationIdentity: context.model.cacheComputationIdentity).turboQuantKVLayerCount > 0
         if !hadTQ, hasTQ, let before {
+            slot.cachedCompatibilityKey = nil
             turboQuantCompressionCount += 1
             lastTurboQuantCacheTransition = TurboQuantCacheTransitionSnapshot(
                 before: before,
@@ -4262,6 +4458,7 @@ public actor BatchEngine {
             // Store the growing-chat boundary only when the cache offset proves
             // it covers prompt + generated tokens exactly enough to resume.
             let generatedBoundaryTokens = promptTokens + slot.generatedTokenIds
+                + (slot.forwardedEOSTokenID.map { [$0] } ?? [])
             // Retain the completed-answer snapshot alongside the stripped
             // fallback. A later exact-prefix match decides which one is usable.
             if !isReusablePrefixWarmup,

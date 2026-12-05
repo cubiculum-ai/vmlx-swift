@@ -47,8 +47,50 @@ public protocol TokenEmbedderModel: LanguageModel {
     /// are stored at a padded width (e.g. Inkling-2-Mini: 201024) while valid logits are sliced
     /// to the unpadded vocabulary (200058). `nil` when logits width equals `config.vocab_size`.
     var paddedVocabularySize: Int? { get }
+
+    /// Optional active-vocabulary subset `(prefixCount, suffixStart)` for the drafter's LM head
+    /// projection while all prompt and emitted tokens stay within `[0 ..< prefixCount)` or
+    /// `[suffixStart ..< vocab)`. The target always scores the full vocabulary so speculative
+    /// verification remains 100% lossless.
+    var draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)? { get }
+
+    /// Project hidden states through only the active `[0 ..< prefixCount) ∪ [suffixStart ..< vocab)`
+    /// rows of the target's LM head (zero-copy weight slices). Returns `nil` if unsupported.
+    func projectToDraftSubsetLogits(
+        _ hidden: MLXArray, prefixCount: Int, suffixStart: Int
+    ) -> MLXArray?
 }
 
 extension TokenEmbedderModel {
     public var paddedVocabularySize: Int? { nil }
+    public var draftActiveVocabSplit: (prefixCount: Int, suffixStart: Int)? { nil }
+    public func projectToDraftSubsetLogits(
+        _ hidden: MLXArray, prefixCount: Int, suffixStart: Int
+    ) -> MLXArray? { nil }
+}
+
+/// Task-local scope signaling to `NativeMTPModel.nativeMTPForward` that greedy MTP drafting may
+/// project only the active vocabulary subset `[0 ..< prefixCount) ∪ [suffixStart ..< vocab)`.
+/// Target verification never enters this scope, keeping speculation 100% lossless.
+public enum NativeMTPDraftVocabScope {
+    public final class Scope: @unchecked Sendable {
+        public let prefixCount: Int
+        public let suffixStart: Int
+        public private(set) var usedSubset: Bool = false
+
+        public init(prefixCount: Int, suffixStart: Int) {
+            self.prefixCount = prefixCount
+            self.suffixStart = suffixStart
+        }
+
+        public func markUsedSubset() {
+            usedSubset = true
+        }
+    }
+
+    @TaskLocal public static var current: Scope? = nil
+
+    public static func with<T>(_ scope: Scope, _ body: () -> T) -> T {
+        $current.withValue(scope, operation: body)
+    }
 }
