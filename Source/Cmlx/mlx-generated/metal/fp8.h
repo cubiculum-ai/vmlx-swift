@@ -53,7 +53,8 @@ struct fp8_e8m0 {
       bits = 0xFF;
       return;
     }
-    if (x < 0.0f) {
+    // 0 and -0 have no finite log2. They get the smallest scale.
+    if (!(x > 0.0f)) {
       bits = 0x00;
       return;
     }
