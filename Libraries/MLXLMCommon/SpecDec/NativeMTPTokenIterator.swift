@@ -502,52 +502,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     /// before the next commit so an unverified draft can never persist.
     private var headChainPairs = 0
 
-    /// Chained heads always take every confirmed pair: their heads read each other's rows at every
-    /// position, so the A/B switch above (for recursive heads) does not apply to them.
     private var canAlignHeadCache: Bool {
-        (Self.alignedHeadCacheEnabled || usesChainedDrafts) && mtpCache.allSatisfy { $0.isTrimmable }
-    }
-
-    private var usesChainedDrafts: Bool {
-        (model as? any NativeMTPChainedDraftModel)?.nativeMTPUsesChainedDrafts ?? false
-    }
-
-    /// A chained drafter's (hidden, next token) pairs from autoregressive steps (the seed calibration and paused
-    /// stretches), committed in one call when speculation resumes. Chained heads read each other's rows at every
-    /// position, so they keep their whole history, primed prompt included, instead of the fresh head cache a
-    /// recursive head gets at each resume. Bounded: past `chainedPendingLimit` pairs all but the newest are
-    /// committed at once.
-    private var chainedPendingHidden: [MLXArray] = []
-    private var chainedPendingTokens: [MLXArray] = []
-    private static let chainedPendingLimit = 256
-
-    /// A pausing cycle drops its confirmed pairs (it drafts nothing); a chained drafter commits them so its
-    /// history stays whole. Without them (a repair path) the heads start afresh at resume.
-    private mutating func keepChainedHeadsThroughPause(hidden: MLXArray?, tokens: MLXArray?) {
-        guard usesChainedDrafts, !forceAutoregressiveFallback else { return }
-        if let hidden, let tokens {
-            model.nativeMTPPrime(hiddenStates: hidden, nextTokenIds: tokens, cache: mtpCache)
-        } else {
-            mtpCache = model.makeNativeMTPCache()
-            mtpCacheRefreshCount += 1
-        }
-        chainedPendingHidden.removeAll(keepingCapacity: true)
-        chainedPendingTokens.removeAll(keepingCapacity: true)
-    }
-
-    /// Records an autoregressive step's pair for a chained drafter (see `chainedPendingHidden`).
-    private mutating func recordChainedARPair(hidden: MLXArray, token: MLXArray) {
-        guard usesChainedDrafts, !forceAutoregressiveFallback else { return }
-        chainedPendingHidden.append(hidden)
-        chainedPendingTokens.append(token.reshaped(1, 1))
-        guard chainedPendingHidden.count > Self.chainedPendingLimit else { return }
-        let count = chainedPendingHidden.count - 1
-        model.nativeMTPPrime(
-            hiddenStates: concatenated(Array(chainedPendingHidden.prefix(count)), axis: 1),
-            nextTokenIds: concatenated(Array(chainedPendingTokens.prefix(count)), axis: 1),
-            cache: mtpCache)
-        chainedPendingHidden.removeFirst(count)
-        chainedPendingTokens.removeFirst(count)
+        Self.alignedHeadCacheEnabled && mtpCache.allSatisfy { $0.isTrimmable }
     }
 
     /// Static so callers can trim without holding a mutating borrow on
@@ -582,6 +538,15 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     /// Resolved promotion ceiling: fixed requests never exceed their chosen depth; adaptive requests may
     /// explore to the runtime's top rung (`NativeMTPDepthPolicy.runtimeTopRung`) or a lower explicit limit.
     let adaptiveDepthCeiling: Int
+    /// True while a short AR seed (2 steps) or periodic calibration (2 steps)
+    /// is incrementally folding confirmed `(hidden, token)` pairs into `mtpCache`
+    /// so prompt-primed / conversation-aligned head context survives into verify.
+    private var arPreservingHeadCache = false
+    /// `VMLX_MTP_PRESERVE_PRIMED_HEAD=0` restores legacy cold-start / calibration
+    /// `mtpCache` reset for A/B testing.
+    private static let preservePrimedHeadAcrossShortAR =
+        ProcessInfo.processInfo.environment["VMLX_MTP_PRESERVE_PRIMED_HEAD"] != "0"
+
     /// Cost-model depth owner for explicitly adaptive requests (NativeMTPDepthChooser.swift).
     private var depthChooser: NativeMTPDepthChooser?
     private var depthChooserLastStamp: (cycle: Int, time: TimeInterval)?
@@ -1126,10 +1091,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             totalUnitCount: totalPromptCount, detail: "native-mtp"))
         // Prompt priming (recursive heads only; a block drafter reads the target cache instead).
         let usesBlockDrafts = (model as? any NativeMTPBlockDraftModel)?.nativeMTPUsesBlockDrafts ?? false
-        // A media prompt is primed only by a model whose media prefill folds its chunks too.
-        let primesMedia = (model as? any NativeMTPPromptPrimingModel)?.nativeMTPPrimesMediaPrompts ?? false
         let primer = NativeMTPPromptPrimer.enabled && model is any NativeMTPPromptPrimingModel
-            && !usesBlockDrafts && (!inputForPrepare.hasMediaContent || primesMedia)
+            && !usesBlockDrafts && !inputForPrepare.hasMediaContent
             ? NativeMTPPromptPrimer(model: model, cache: mtpCache) : nil
         // A restored suffix of a media chat continues at the FULL prompt's M-RoPE positions (as
         // TokenIterator does); without this the suffix was positioned from the suffix alone.
@@ -1269,30 +1232,54 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             }
         }
         let draftStart = NativeMTPClock.now()
-        prefillProgressHandler?(
-            PrefillProgress(
-                stage: .prefill, completedUnitCount: self.promptTokenIds.count,
-                totalUnitCount: self.promptTokenIds.count, detail: "native-mtp-initial-drafts"))
-        try Task.checkCancellation()
-        let draftBatch = Self.makeDrafts(
-            model: model,
-            hidden: Self.lastHidden(bridge.hiddenStates),
-            nextToken: secondToken,
-            mtpCache: mtpCache,
-            targetCache: self.cache,
-            depth: self.currentDepth,
-            sampler: sampler,
-            speculativeSampler: speculativeSampler,
-            processor: processor,
-            activeVocabSplit: self.draftActiveVocabInRange ? self.draftActiveVocabSplit : nil)
-        drafts = draftBatch.tokens
-        draftsAreCopy = false
-        draftProbabilities = draftBatch.probabilities
-        // Keep the confirmed bridge; deeper head rows are speculative.
-        headChainPairs = canAlignHeadCache ? draftBatch.speculativeHeadRows : 0
-        mtpForwardCount += draftBatch.forwardCount
-        materializeSyncTime += draftBatch.materializeSyncTime
-        self.mtpDraftTime += NativeMTPClock.now() - draftStart
+        if !Self.arSafetyDisabled, arSafetySeedStepSec == nil, Self.preservePrimedHeadAcrossShortAR {
+            // The very next `next()` calls run 2 AR seed steps to time single-token AR before
+            // verify cycle #1. Avoid running initial `makeDrafts` (whose proposals would be thrown
+            // away on AR step 1) and fold the confirmed bridge pair `(h_n, secondToken)` into the
+            // prompt-primed `mtpCache` so prompt priming actually survives into verify cycle #1.
+            try Task.checkCancellation()
+            if canAlignHeadCache, !mtpCache.isEmpty {
+                model.nativeMTPPrime(
+                    hiddenStates: Self.lastHidden(bridge.hiddenStates),
+                    nextTokenIds: Self.tokenInput(secondToken),
+                    cache: mtpCache)
+                let states = mtpCache.flatMap { $0.innerState() }
+                if !states.isEmpty { asyncEval(states) }
+                mtpForwardCount += 1
+                arPreservingHeadCache = true
+            }
+            drafts = []
+            draftsAreCopy = false
+            draftProbabilities = []
+            headChainPairs = 0
+            self.mtpDraftTime += NativeMTPClock.now() - draftStart
+        } else {
+            prefillProgressHandler?(
+                PrefillProgress(
+                    stage: .prefill, completedUnitCount: self.promptTokenIds.count,
+                    totalUnitCount: self.promptTokenIds.count, detail: "native-mtp-initial-drafts"))
+            try Task.checkCancellation()
+            let draftBatch = Self.makeDrafts(
+                model: model,
+                hidden: Self.lastHidden(bridge.hiddenStates),
+                nextToken: secondToken,
+                mtpCache: mtpCache,
+                targetCache: self.cache,
+                depth: self.currentDepth,
+                sampler: sampler,
+                speculativeSampler: speculativeSampler,
+                processor: processor,
+                activeVocabSplit: self.draftActiveVocabInRange ? self.draftActiveVocabSplit : nil)
+            drafts = draftBatch.tokens
+            draftsAreCopy = false
+            draftProbabilities = draftBatch.probabilities
+            // Keep the confirmed bridge; deeper head rows are speculative.
+            headChainPairs = canAlignHeadCache
+                ? Swift.max(0, draftBatch.tokens.count - 1) : 0
+            mtpForwardCount += draftBatch.forwardCount
+            materializeSyncTime += draftBatch.materializeSyncTime
+            self.mtpDraftTime += NativeMTPClock.now() - draftStart
+        }
 
         // MARK: compiled verify promotion — after prefill and the boundary
         // snapshot, so stored prefix-cache entries stay plain.
@@ -2746,17 +2733,35 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         nextMain = nextToken
         // Policy may clear proposals or replace their cache. Consume this
         // cycle's accepted drafts and commit target state BEFORE that mutation.
+        let canPreserveHead = Self.canPreserveHeadOnAdaptiveDemotion(
+            alignedAndTrimmable: canAlignHeadCache && !mtpCache.isEmpty,
+            targetCommitted: committedCache,
+            targetCacheCompatible: Self.supportsHeadPreservingBlockDemotion(
+                cache, stagedVerify: stagedVerify),
+            hasConfirmedPairs: alignedCommitHidden != nil && alignedCommitTokens != nil,
+            speculativeRows: headChainPairs,
+            requiresRepair: repairedHiddenForNextMTP != nil)
         updateDepthAfterCommittedCycle(
             accepted: accepted,
-            preserveConfirmedHead: Self.canPreserveHeadOnAdaptiveDemotion(
-                alignedAndTrimmable: canAlignHeadCache && !mtpCache.isEmpty,
-                targetCommitted: committedCache,
-                targetCacheCompatible: Self.supportsHeadPreservingBlockDemotion(cache),
-                hasConfirmedPairs: alignedCommitHidden != nil && alignedCommitTokens != nil,
-                speculativeRows: headChainPairs,
-                requiresRepair: repairedHiddenForNextMTP != nil))
+            preserveConfirmedHead: canPreserveHead)
         if forceAutoregressiveFallback || arSafetyPaused {
-            keepChainedHeadsThroughPause(hidden: alignedCommitHidden, tokens: alignedCommitTokens)
+            if arSafetyPaused, arSafetyCalibrationRemaining > 0,
+                Self.preservePrimedHeadAcrossShortAR, canPreserveHead
+            {
+                let primeStart = NativeMTPClock.now()
+                model.nativeMTPPrime(
+                    hiddenStates: alignedCommitHidden ?? hiddenForNextMTP,
+                    nextTokenIds: Self.tokenInput(alignedCommitTokens ?? nextToken),
+                    cache: mtpCache)
+                let states = mtpCache.flatMap { $0.innerState() }
+                if !states.isEmpty { asyncEval(states) }
+                headChainPairs = 0
+                mtpForwardCount += 1
+                mtpDraftTime += NativeMTPClock.now() - primeStart
+                arPreservingHeadCache = true
+            } else {
+                arPreservingHeadCache = false
+            }
             drafts.removeAll(keepingCapacity: true)
             draftsAreCopy = false
             draftProbabilities.removeAll(keepingCapacity: true)
@@ -2765,9 +2770,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         if draftsAreCopy {
             copyProposer?.observe(drafted: drafts.count, accepted: accepted)
         }
-        // Copy window for the next cycle (greedy staged verify only). With a proposal the head still drafts
-        // ONE level: that forward commits this cycle's confirmed pairs to the aligned head cache (later head
-        // drafts need that context); its single draft is then superseded by the copies.
+        // Copy window for the next cycle (greedy staged verify only). Fold this cycle's
+        // confirmed pairs into the aligned head cache via `nativeMTPPrime` (skipping the
+        // 248k `lm_head` + sampler whose single draft would be superseded by copies).
         var copyWindow: [Int] = []
         if stagedVerify, speculativeSampler.isGreedy || topKAcceptance != nil, processor == nil,
             NativeMTPCopyProposer.enabled
@@ -2785,34 +2790,44 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             }
         }
         let draftStart = NativeMTPClock.now()
-        let draftBatch = Self.makeDrafts(
-            model: model,
-            hidden: alignedCommitHidden ?? hiddenForNextMTP,
-            nextToken: alignedCommitTokens ?? nextToken,
-            mtpCache: mtpCache,
-            targetCache: cache,
-            depth: copyWindow.isEmpty ? currentDepth : 1,
-            sampler: sampler,
-            speculativeSampler: speculativeSampler,
-            processor: processor,
-            activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
-        if copyWindow.isEmpty {
-            drafts = draftBatch.tokens
-            draftProbabilities = draftBatch.probabilities
-            draftsAreCopy = false
-        } else {
+        if !copyWindow.isEmpty {
+            model.nativeMTPPrime(
+                hiddenStates: alignedCommitHidden ?? hiddenForNextMTP,
+                nextTokenIds: Self.tokenInput(alignedCommitTokens ?? nextToken),
+                cache: mtpCache)
+            let states = mtpCache.flatMap { $0.innerState() }
+            if !states.isEmpty { asyncEval(states) }
             let dtype = nextToken.dtype
             drafts = copyWindow.map { MLXArray([Int32($0)]).asType(dtype) }
             draftProbabilities = []
             draftsAreCopy = true
+            headChainPairs = 0
+            mtpForwardCount += 1
+            mtpDraftTime += NativeMTPClock.now() - draftStart
+        } else {
+            let draftBatch = Self.makeDrafts(
+                model: model,
+                hidden: alignedCommitHidden ?? hiddenForNextMTP,
+                nextToken: alignedCommitTokens ?? nextToken,
+                mtpCache: mtpCache,
+                targetCache: cache,
+                depth: currentDepth,
+                sampler: sampler,
+                speculativeSampler: speculativeSampler,
+                processor: processor,
+                activeVocabSplit: draftActiveVocabInRange ? draftActiveVocabSplit : nil)
+            drafts = draftBatch.tokens
+            draftProbabilities = draftBatch.probabilities
+            draftsAreCopy = false
+            // Levels beyond the first append speculative rows to the head
+            // cache; record how many so the next cycle trims them before
+            // committing confirmed pairs over the top.
+            headChainPairs = canAlignHeadCache
+                ? Swift.max(0, draftBatch.tokens.count - 1) : 0
+            mtpForwardCount += draftBatch.forwardCount
+            materializeSyncTime += draftBatch.materializeSyncTime
+            mtpDraftTime += NativeMTPClock.now() - draftStart
         }
-        // Levels beyond the first append speculative rows to the head
-        // cache; record how many so the next cycle trims them before
-        // committing confirmed pairs over the top.
-        headChainPairs = canAlignHeadCache ? draftBatch.speculativeHeadRows : 0
-        mtpForwardCount += draftBatch.forwardCount
-        materializeSyncTime += draftBatch.materializeSyncTime
-        mtpDraftTime += NativeMTPClock.now() - draftStart
 
         maybePrefetchNextVerify(stagedVerify: stagedVerify)
     }
@@ -3059,7 +3074,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
     /// After every verify cycle (any depth policy): sample, then either
     /// judge a resume probe or run the windowed trip test.
-    private mutating func arSafetyAfterVerifyCycle(accepted: Int) {
+    private mutating func arSafetyAfterVerifyCycle(
+        accepted: Int, preserveConfirmedHead: Bool = false
+    ) {
         guard !Self.arSafetyDisabled, !forceAutoregressiveFallback else { return }
         arSafetyEmittedTotal += accepted + 1
         let now = arSafetyClockNow()
@@ -3139,10 +3156,12 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 wallMs: wallMs, medianMs: median, arMs: arMs, margin: 1,
                 depth: currentDepth)
             if (mtpMs > arMs && median > arMs) || confirmedMeanLoss {
-                arSafetyDemoteOrPause(reason: String(
-                    format: "ar_safety_fresh_loss(mtp=%.1fms/tok median=%.1fms live_ar=%.1fms depth=%d)",
-                    mtpMs, median, arMs, currentDepth)
-                    + (confirmedMeanLoss ? " confirmed_mean_loss=true" : ""))
+                arSafetyDemoteOrPause(
+                    reason: String(
+                        format: "ar_safety_fresh_loss(mtp=%.1fms/tok median=%.1fms live_ar=%.1fms depth=%d)",
+                        mtpMs, median, arMs, currentDepth)
+                        + (confirmedMeanLoss ? " confirmed_mean_loss=true" : ""),
+                    preserveConfirmedHead: preserveConfirmedHead)
             }
         } else {
             // Seed-only/context-scaled references cannot confirm mean losses.
@@ -3154,9 +3173,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 deltaVerifyMs: (newest.verifyTotal - oldest.verifyTotal) * 1000,
                 margin: Self.arSafetyMargin),
                 median > verdict.arBaselineMs * Self.arSafetyMargin {
-                arSafetyDemoteOrPause(reason: String(
-                    format: "ar_safety_windowed(mtp=%.1fms/tok ar=%.1fms depth=%d)",
-                    verdict.mtpMsPerToken, verdict.arBaselineMs, currentDepth))
+                arSafetyDemoteOrPause(
+                    reason: String(
+                        format: "ar_safety_windowed(mtp=%.1fms/tok ar=%.1fms depth=%d)",
+                        verdict.mtpMsPerToken, verdict.arBaselineMs, currentDepth),
+                    preserveConfirmedHead: preserveConfirmedHead)
             }
         }
     }
@@ -3168,7 +3189,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         upperProbeNotBeforeCycle[currentDepth] = verifyCalls + delay
     }
 
-    private mutating func arSafetyDemoteOrPause(reason: String) {
+    private mutating func arSafetyDemoteOrPause(
+        reason: String, preserveConfirmedHead: Bool = false
+    ) {
         guard currentDepth > 1 else {
             arSafetyPause(reason: reason)
             return
@@ -3190,12 +3213,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         arSafetyProbeCyclesRemaining = 0
         arSafetyProbeStartedAt = nil
         windowsSinceUpperProbe = 0
-        // Chained heads keep their history: the next cycle simply drafts fewer tokens.
-        if !usesChainedDrafts {
+        if !preserveConfirmedHead {
             mtpCache = model.makeNativeMTPCache()
             mtpCacheRefreshCount += 1
+            headChainPairs = 0
         }
-        headChainPairs = 0
         RuntimeDiagnostics.write(Data(
             "[NativeMTP] ar_safety depth=\(previous)->\(currentDepth) reason=\(reason)\n".utf8))
     }
@@ -3243,9 +3265,25 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             if let first = arSafetySeedFirstSampleSec {
                 arSafetySeedStepSec = Swift.min(first, stepSec)
                 arSafetyLastMeasuredToken = tokenCount
-                arSafetyStartSpeculating(hidden: hidden, nextToken: nextToken, probe: false)
+                let keepHead = arPreservingHeadCache
+                arPreservingHeadCache = false
+                arSafetyStartSpeculating(
+                    hidden: hidden, nextToken: nextToken, probe: false,
+                    preserveHeadCache: keepHead)
             } else {
                 arSafetySeedFirstSampleSec = stepSec
+                if arPreservingHeadCache, canAlignHeadCache, !mtpCache.isEmpty {
+                    let primeStart = NativeMTPClock.now()
+                    model.nativeMTPPrime(
+                        hiddenStates: hidden,
+                        nextTokenIds: Self.tokenInput(nextToken),
+                        cache: mtpCache)
+                    let states = mtpCache.flatMap { $0.innerState() }
+                    if !states.isEmpty { asyncEval(states) }
+                    mtpForwardCount += 1
+                    mtpDraftTime += NativeMTPClock.now() - primeStart
+                    lastARStepWallEnd = NativeMTPClock.now()
+                }
             }
             return
         }
@@ -3268,8 +3306,23 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         arSafetyTokensSincePause += 1
         if arSafetyCalibrationRemaining > 0 {
             arSafetyCalibrationRemaining -= 1
-            guard arSafetyCalibrationRemaining == 0 else { return }
+            if arSafetyCalibrationRemaining > 0 {
+                if arPreservingHeadCache, canAlignHeadCache, !mtpCache.isEmpty {
+                    let primeStart = NativeMTPClock.now()
+                    model.nativeMTPPrime(
+                        hiddenStates: hidden,
+                        nextTokenIds: Self.tokenInput(nextToken),
+                        cache: mtpCache)
+                    let states = mtpCache.flatMap { $0.innerState() }
+                    if !states.isEmpty { asyncEval(states) }
+                    mtpForwardCount += 1
+                    mtpDraftTime += NativeMTPClock.now() - primeStart
+                    lastARStepWallEnd = NativeMTPClock.now()
+                }
+                return
+            }
         } else {
+            arPreservingHeadCache = false
             guard arSafetyTokensSincePause >= arSafetyResumeInterval else { return }
         }
         arSafetyPaused = false
@@ -3278,30 +3331,24 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             // windowed trip test (now against the freshly measured AR) still protects AR speed.
             arSafetyCalibrationResumeDepth = nil
             adaptiveFallbackReason = nil
+            let keepHead = arPreservingHeadCache
+            arPreservingHeadCache = false
             arSafetyStartSpeculating(
-                hidden: hidden, nextToken: nextToken, probe: false, resumeDepth: resumeDepth)
+                hidden: hidden, nextToken: nextToken, probe: false, resumeDepth: resumeDepth,
+                preserveHeadCache: keepHead)
             return
         }
+        arPreservingHeadCache = false
         arSafetyStartSpeculating(hidden: hidden, nextToken: nextToken, probe: true)
     }
 
     private mutating func arSafetyStartSpeculating(
-        hidden: MLXArray, nextToken: MLXArray, probe: Bool, resumeDepth: Int? = nil
+        hidden: MLXArray, nextToken: MLXArray, probe: Bool, resumeDepth: Int? = nil,
+        preserveHeadCache: Bool = false
     ) {
-        // Same re-prime the depth controller uses on every depth change: a
-        // fresh head cache, drafts from the current hidden. Drafts are only
-        // proposals — verification owns every emitted token — so a cold head
-        // cache can only cost acceptance, never correctness. A chained drafter
-        // instead commits the autoregressive steps' pairs it missed and keeps
-        // its history (`chainedPendingHidden`).
-        var draftHidden = hidden
-        var draftToken = nextToken
-        if usesChainedDrafts, !chainedPendingHidden.isEmpty {
-            draftHidden = concatenated(chainedPendingHidden, axis: 1)
-            draftToken = concatenated(chainedPendingTokens, axis: 1)
-            chainedPendingHidden.removeAll(keepingCapacity: true)
-            chainedPendingTokens.removeAll(keepingCapacity: true)
-        } else {
+        // Same re-prime the depth controller uses on every depth change unless
+        // short AR seed / calibration kept the aligned head cache current.
+        if !preserveHeadCache {
             mtpCache = model.makeNativeMTPCache()
             mtpCacheRefreshCount += 1
         }
@@ -3321,8 +3368,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let draftStart = NativeMTPClock.now()
         let draftBatch = Self.makeDrafts(
             model: model,
-            hidden: draftHidden,
-            nextToken: draftToken,
+            hidden: hidden,
+            nextToken: nextToken,
             mtpCache: mtpCache,
             targetCache: cache,
             depth: currentDepth,
@@ -3333,16 +3380,19 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
-        headChainPairs = canAlignHeadCache ? draftBatch.speculativeHeadRows : 0
+        headChainPairs = canAlignHeadCache
+            ? Swift.max(0, draftBatch.tokens.count - 1) : 0
         mtpForwardCount += draftBatch.forwardCount
         materializeSyncTime += draftBatch.materializeSyncTime
         mtpDraftTime += NativeMTPClock.now() - draftStart
     }
 
-    /// Block commit's Boolean does not certify hybrid companion state.
-    /// Admit only concrete nonempty, entirely trimmable target caches here.
-    static func supportsHeadPreservingBlockDemotion(_ cache: [KVCache]) -> Bool {
-        !cache.isEmpty && cache.allSatisfy { $0.isTrimmable }
+    /// Block commit's Boolean does not certify hybrid companion state unless the
+    /// staged verifier committed recurrent state directly (`stagedVerify == true`).
+    static func supportsHeadPreservingBlockDemotion(
+        _ cache: [KVCache], stagedVerify: Bool = false
+    ) -> Bool {
+        !cache.isEmpty && (stagedVerify || cache.allSatisfy { $0.isTrimmable })
     }
 
     /// Valid only after real target commit and speculative-head trim. This
@@ -3374,7 +3424,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
         let previousDepth = currentDepth
         let previousTrips = arSafetyTrips
-        arSafetyAfterVerifyCycle(accepted: accepted)
+        arSafetyAfterVerifyCycle(accepted: accepted, preserveConfirmedHead: preserveConfirmedHead)
         // A loss/recovery decision owns the cycle. Do not immediately undo it
         // through the acceptance controller on the same committed tokens.
         guard currentDepth == previousDepth, arSafetyTrips == previousTrips else { return }
@@ -3397,10 +3447,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             }
             return
         }
-        if var chooser = depthChooser, stagedVerifierCommitCount > 0, speculativeSampler.isGreedy,
+        if var chooser = depthChooser, stagedVerifierCommitCount > 0,
             !forceAutoregressiveFallback
         {
-            let now = NativeMTPClock.now()
+            let now = arSafetyClockNow()
             let period = depthChooserLastStamp.flatMap { last in
                 last.cycle == verifyCalls - 1 ? now - last.time : nil
             }
@@ -3414,8 +3464,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 }
             }
             let cycleDepth = currentDepth
+            let contextOffset = cache.first?.offset ?? 0
             chooser.observe(
-                cycleDepth: cycleDepth, accepted: accepted, seconds: period, ceiling: ceiling)
+                cycleDepth: cycleDepth, accepted: accepted, seconds: period, ceiling: ceiling,
+                contextOffset: contextOffset)
             depthChooser = chooser
             let next = chooser.depth
             if next != currentDepth {
@@ -3433,7 +3485,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             }
             return
         }
-        let now = NativeMTPClock.now()
+        let now = arSafetyClockNow()
         let cycleWall = lastAdaptiveCycleTimestamp.map { now - $0 } ?? 0
         lastAdaptiveCycleTimestamp = now
         adaptiveWindow.append(
@@ -3786,7 +3838,6 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let stepEnd = NativeMTPClock.now()
         let stepSec = lastARStepWallEnd.map { stepEnd - $0 } ?? (stepEnd - verifyStart)
         lastARStepWallEnd = stepEnd
-        recordChainedARPair(hidden: Self.lastHidden(output.hiddenStates), token: token)
         arSafetyAfterARStep(
             stepSec: stepSec,
             hidden: Self.lastHidden(output.hiddenStates),
@@ -3981,7 +4032,6 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 speculativeRows: headChainPairs,
                 requiresRepair: false))
         if forceAutoregressiveFallback || arSafetyPaused {
-            keepChainedHeadsThroughPause(hidden: alignedCommitHidden, tokens: alignedCommitTokens)
             drafts.removeAll(keepingCapacity: true)
             draftsAreCopy = false
             draftProbabilities.removeAll(keepingCapacity: true)
@@ -4008,7 +4058,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
-        headChainPairs = alignHeadHistory ? draftBatch.speculativeHeadRows : 0
+        headChainPairs = alignHeadHistory
+            ? Swift.max(0, draftBatch.tokens.count - 1) : 0
         mtpForwardCount += draftBatch.forwardCount
         materializeSyncTime += draftBatch.materializeSyncTime
         mtpDraftTime += NativeMTPClock.now() - draftStart
@@ -4028,9 +4079,6 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let probabilities: [MLXArray]
         let forwardCount: Int
         let materializeSyncTime: TimeInterval
-        /// Head-cache rows this draft left that only the iterator can trim: a recursive head's levels
-        /// beyond the first. Chained heads drop their own at their next commit, so theirs is 0.
-        let speculativeHeadRows: Int
     }
 
     static var sampledStagedVerifyEnabled: Bool {
@@ -4314,40 +4362,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 tokens: tokens,
                 probabilities: probabilities,
                 forwardCount: 1,
-                materializeSyncTime: NativeMTPClock.now() - syncStart,
-                speculativeHeadRows: 0)
-        }
-        // Chained heads (Granite Docling) commit the confirmed pairs and draft the whole path in one
-        // call. Each head's draft token comes from the iterator's sampler, as a recursive head's does,
-        // so sampled acceptance keeps its q distributions and the processor sees every draft.
-        if let chained = model as? any NativeMTPChainedDraftModel, chained.nativeMTPUsesChainedDrafts {
-            var tokens: [MLXArray] = []
-            var probabilities: [MLXArray] = []
-            var materializeSyncTime: TimeInterval = 0
-            var draftProcessor = processor
-            let forwardCount = chained.nativeMTPChainDraft(
-                hiddenStates: hidden, nextTokenIds: nextToken.reshaped(1, -1), depth: depth, cache: mtpCache
-            ) { logits in
-                let draft = Self.sampleLast(
-                    logits: logits,
-                    sampler: sampler,
-                    speculativeSampler: speculativeSampler,
-                    processor: &draftProcessor)
-                let syncStart = NativeMTPClock.now()
-                asyncEval(draft.token)
-                materializeSyncTime += NativeMTPClock.now() - syncStart
-                tokens.append(draft.token)
-                if !speculativeSampler.isGreedy {
-                    probabilities.append(draft.probabilities)
-                }
-                return draft.token
-            }
-            return DraftBatch(
-                tokens: tokens,
-                probabilities: probabilities,
-                forwardCount: forwardCount,
-                materializeSyncTime: materializeSyncTime,
-                speculativeHeadRows: 0)
+                materializeSyncTime: NativeMTPClock.now() - syncStart)
         }
         var tokens: [MLXArray] = []
         tokens.reserveCapacity(depth)
@@ -4413,8 +4428,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             tokens: tokens,
             probabilities: probabilities,
             forwardCount: forwardCount,
-            materializeSyncTime: materializeSyncTime,
-            speculativeHeadRows: Swift.max(0, tokens.count - 1))
+            materializeSyncTime: materializeSyncTime)
     }
 
     private static func canCommitVerifierCache(_ cache: [KVCache]) -> Bool {
@@ -4630,6 +4644,12 @@ extension NativeMTPTokenIterator {
         let probeCycles: Int
         let trips: Int
         let resumes: Int
+    }
+
+    /// The head cache's rows, how many of them are the current drafts' speculative rows, and how many sampled
+    /// tokens `next()` has not returned yet.
+    var testingHeadRows: (rows: Int, speculative: Int, queuedTokens: Int) {
+        (mtpCache.first?.offset ?? 0, headChainPairs, pendingTokens.count - pendingIndex)
     }
 
     var testingGovernorSnapshot: GovernorTestSnapshot {

@@ -1361,6 +1361,44 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         return trimmed
     }
 
+    /// Zero-copy view of a ``RotatingKVCache``'s underlying circular buffer that
+    /// preserves the exact logical sequence `[0 ..< contextLength)` returned by
+    /// ``temporallyOrderedKV()`` without copying or concatenating the ring.
+    internal struct RawRingView {
+        let keys: MLXArray
+        let values: MLXArray
+        let keepCount: Int
+        let ringStart: Int
+        let ringCapacity: Int
+        let contextLength: Int
+    }
+
+    /// Return a zero-copy circular-ring descriptor matching ``temporallyOrderedKV()``
+    /// logical ordering `[0 ..< contextLength)`, or `nil` if empty or irregular.
+    internal func rawRingView() -> RawRingView? {
+        guard let keys = self.keys, let values = self.values else { return nil }
+        let bufLen = keys.dim(2)
+        guard values.dim(2) == bufLen, bufLen > 0, keep >= 0, keep <= bufLen else { return nil }
+        if idx == bufLen {
+            let ctxLen = Swift.min(offset, bufLen)
+            return RawRingView(
+                keys: keys, values: values, keepCount: 0, ringStart: 0,
+                ringCapacity: bufLen, contextLength: ctxLen)
+        } else if idx < offset {
+            guard keep <= idx, idx < bufLen else { return nil }
+            let ctxLen = Swift.min(offset, bufLen)
+            return RawRingView(
+                keys: keys, values: values, keepCount: keep, ringStart: idx,
+                ringCapacity: bufLen, contextLength: ctxLen)
+        } else {
+            guard idx >= 0, idx <= bufLen else { return nil }
+            let ctxLen = Swift.min(offset, idx)
+            return RawRingView(
+                keys: keys, values: values, keepCount: 0, ringStart: 0,
+                ringCapacity: bufLen, contextLength: ctxLen)
+        }
+    }
+
     /// Read the cached keys/values in temporal order without mutating
     /// rotation state (`offset`/`idx` are untouched).
     ///
@@ -1626,6 +1664,22 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         let trimmedValues = treeMap({ $0[.ellipsis, ..<offset, 0...] }, currentValues)
 
         return (trimmedKeys, trimmedValues)
+    }
+
+    /// `QuantizedKVCache.updateQuantized` always returns keys/values trimmed to exact length
+    /// `prevOffset + n`. Bottom-right-aligned symbolic `.causal` (`k <= (N - L) + q`) is exact
+    /// for all `offset >= 0`, avoids multi-GB `[chunk, N]` Bool mask allocation on long prefill,
+    /// and unlocks `QuantizedFlashDecodeAttention` on `L = 2..16` SpecDec/MTP verify steps.
+    public override func makeMask(
+        n: Int, windowSize: Int?, returnArray: Bool
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        if n == 1 {
+            return .none
+        }
+        if returnArray || (windowSize != nil && (offset + n) > windowSize!) {
+            return .array(createCausalMask(n: n, offset: offset, windowSize: windowSize))
+        }
+        return .causal
     }
 
     /// This method is required by the KVCache protocol, but it is not intended to be used with QuantizedKVCache.
@@ -2567,6 +2621,23 @@ public func quantizedScaledDotProductAttention(
             mask: mask,
             groupSize: groupSize,
             bits: bits)
+    }
+
+    if QuantizedFlashDecodeAttention.isPrefillEligible(
+        queries: queries,
+        quantizedKeys: quantizedKeys,
+        quantizedValues: quantizedValues,
+        mask: mask)
+    {
+        return QuantizedFlashDecodeAttention.attendPrefill(
+            queries: queries,
+            quantizedKeys: quantizedKeys,
+            quantizedValues: quantizedValues,
+            scale: scale,
+            mask: mask,
+            groupSize: groupSize,
+            bits: bits,
+            mode: mode)
     }
 
     let (B, nQHeads, L, D) = (queries.dim(0), queries.dim(1), queries.dim(2), queries.dim(3))

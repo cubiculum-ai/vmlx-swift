@@ -616,11 +616,12 @@ enum Qwen4ExpCompiledMoE {
         _ x: MLXArray, gate: QuantizedLinear, up: QuantizedLinear, down: QuantizedLinear,
         gateBiases: MLXArray, upBiases: MLXArray, downBiases: MLXArray, sharedGateWeight: MLXArray
     ) -> MLXArray? {
-        let rows = x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0
-        guard enabled, !CompiledDecodeTrace.isActive, (1 ... 8).contains(rows), x.dtype == .bfloat16 else {
+        let isBatchedDecode = x.ndim == 3 && x.dim(0) >= 2 && x.dim(1) == 1 && (2 ... 16).contains(x.dim(0))
+        let rows = isBatchedDecode ? x.dim(0) : (x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0)
+        guard enabled, !CompiledDecodeTrace.isActive, (1 ... 16).contains(rows), x.dtype == .bfloat16 else {
             return nil
         }
-        if rows > 1, !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "moe") {
+        if !isBatchedDecode, rows > 1, !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "moe") {
             return nil
         }
         for q in [gate, up, down] {
@@ -633,7 +634,9 @@ enum Qwen4ExpCompiledMoE {
             sharedGateWeight.dtype == .bfloat16 || sharedGateWeight.dtype == .float32
         else { return nil }
         let groupSize = gate.groupSize, bits = gate.bits
-        let key = "sharedF16|rows\(rows)|\(x.dim(-1))|\(gate.weight.dim(0))|\(groupSize)|\(bits)|\(sharedGateWeight.dtype)"
+        let key = "sharedF16|rows\(rows)|b\(isBatchedDecode ? 1 : 0)|\(x.dim(-1))|\(gate.weight.dim(0))|\(groupSize)|\(bits)|\(sharedGateWeight.dtype)"
+        let outB = isBatchedDecode ? rows : 1
+        let outS = isBatchedDecode ? 1 : rows
         lock.lock()
         var region = sharedRegions[key]
         if region == nil {
@@ -646,14 +649,14 @@ enum Qwen4ExpCompiledMoE {
                         : quantizedMM(v.reshaped(rows, 1, k), args[w][.newAxis], scales: args[w + 1][.newAxis],
                                       biases: args[w + 2][.newAxis], transpose: true, groupSize: groupSize,
                                       bits: bits, mode: .affine)
-                    return product.reshaped(1, rows, -1).asType(.bfloat16)
+                    return product.reshaped(outB, outS, -1).asType(.bfloat16)
                 }
                 let activated = silu(project(args[0], 1)) * project(args[0], 4)
                 let shared = project(activated, 7)
                 let k = args[0].dim(-1)
                 let gateOutput = (rows == 1
                     ? matmul(args[0].reshaped(1, k), args[10].transposed())
-                    : matmul(args[0].reshaped(rows, 1, k), args[10].transposed())).reshaped(1, rows, -1)
+                    : matmul(args[0].reshaped(rows, 1, k), args[10].transposed())).reshaped(outB, outS, -1)
                 return [sigmoid(gateOutput) * shared]
             }
             sharedRegions[key] = region
@@ -678,9 +681,11 @@ enum Qwen4ExpCompiledMoE {
         // taking the 1-row step's arithmetic — M = 1 products per row ([rows, 1, K] batches) inside the
         // same compiled region, so the fused silu*up and sigmoid*shared epilogues round exactly like AR.
         // Outside the scope a multi-row call keeps its previous (uncompiled) route.
-        let rows = x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0
-        guard enabled, !CompiledDecodeTrace.isActive, (1 ... 8).contains(rows),
+        let isBatchedDecode = x.ndim == 3 && x.dim(0) >= 2 && x.dim(1) == 1 && (2 ... 16).contains(x.dim(0))
+        let rows = isBatchedDecode ? x.dim(0) : (x.ndim == 3 && x.dim(0) == 1 ? x.dim(1) : 0)
+        guard enabled, !CompiledDecodeTrace.isActive, (1 ... 16).contains(rows),
             rows == 1
+                || isBatchedDecode
                 || FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "moe"),
             x.dtype == .bfloat16,
             [
@@ -690,7 +695,9 @@ enum Qwen4ExpCompiledMoE {
             .allSatisfy({ $0.dtype == .bfloat16 })
                 && sharedGateWeight.dtype == .bfloat16
         else { return nil }
-        let key = "shared|rows\(rows)|\(x.dim(-1))|\(gateWeight.dim(0))|\(groupSize)|\(bits)|\(mode)"
+        let key = "shared|rows\(rows)|b\(isBatchedDecode ? 1 : 0)|\(x.dim(-1))|\(gateWeight.dim(0))|\(groupSize)|\(bits)|\(mode)"
+        let outB = isBatchedDecode ? rows : 1
+        let outS = isBatchedDecode ? 1 : rows
         lock.lock()
         var region = sharedRegions[key]
         if region == nil {
@@ -715,13 +722,13 @@ enum Qwen4ExpCompiledMoE {
                         v.reshaped(rows, 1, k), args[w][.newAxis], scales: args[w + 1][.newAxis],
                         biases: args[w + 2][.newAxis], transpose: true, groupSize: groupSize,
                         bits: bits, mode: mode
-                    ).reshaped(1, rows, -1)
+                    ).reshaped(outB, outS, -1)
                 }
                 let activated = silu(project(args[0], 1)) * project(args[0], 4)
                 let shared = project(activated, 7)
                 let k = args[0].dim(-1)
                 let gateOutput = matmul(args[0].reshaped(rows, 1, k), args[10].transposed())
-                    .reshaped(1, rows, -1)
+                    .reshaped(outB, outS, -1)
                 return [sigmoid(gateOutput) * shared]
             }
             sharedRegions[key] = region
@@ -1331,18 +1338,19 @@ private let vlmGatedDeltaCommitTreeKernel: MLXFast.MLXFastKernel = {
           auto v_ = v + (node * Hv + hv_idx) * Dv;
           const float g_ = static_cast<float>(g[node * Hv + hv_idx]);
           float kv_mem = 0.0f;
+          float k_val[n_per_t];
           for (int i = 0; i < n_per_t; ++i) {
             auto s_idx = n_per_t * dk_idx + i;
+            k_val[i] = static_cast<float>(k_[s_idx]);
             state[i] = state[i] * g_;
-            kv_mem += state[i] * k_[s_idx];
+            kv_mem += state[i] * k_val[i];
           }
           kv_mem = simd_sum(kv_mem);
           auto beta_value = 1.0f
               / (1.0f + metal::fast::exp(-static_cast<float>(b[node * Hv + hv_idx])));
-          auto delta = (v_[dv_idx] - kv_mem) * beta_value;
+          auto delta = (static_cast<float>(v_[dv_idx]) - kv_mem) * beta_value;
           for (int i = 0; i < n_per_t; ++i) {
-            auto s_idx = n_per_t * dk_idx + i;
-            state[i] = state[i] + k_[s_idx] * delta;
+            state[i] = state[i] + k_val[i] * delta;
           }
         }
         auto o_state = state_out + (hv_idx * Dv + dv_idx) * Dk;
@@ -3128,7 +3136,7 @@ enum Qwen35Language {
                     let k = split[1].reshaped(B, S, numKHeads, headKDim)
                     v = split[2].reshaped(B, S, numVHeads, headVDim)
                     var groupedNorm: MLXArray?
-                    if fuseQKNormalization, mask == nil, !recordPrefixCommitStates,
+                    if fuseQKNormalization, mask == nil,
                         Qwen4ExpGDNQKNorm.eligible(shape: convOut.shape, dtype: convOut.dtype,
                                                  heads: numKHeads, headDimension: headKDim)
                     {
@@ -3182,6 +3190,9 @@ enum Qwen35Language {
                 initialState = nil
             }
             var state = initialState
+            let stagedG: MLXArray? = stageVerify
+                ? (precomputedG ?? computeGatedDeltaG(aLog, a, dtBias))
+                : nil
 
             var out: MLXArray
             (out, state) = gatedDeltaUpdate(
@@ -3192,7 +3203,7 @@ enum Qwen35Language {
                 b: b,
                 aLog: aLog,
                 dtBias: dtBias,
-                precomputedG: precomputedG,
+                precomputedG: stagedG ?? precomputedG,
                 state: state,
                 mask: mask,
                 roundStateEachStep: recordPrefixCommitStates
@@ -3216,7 +3227,7 @@ enum Qwen35Language {
                     cache.stageVerifySlot(0, qNormed)
                     cache.stageVerifySlot(1, kNormed)
                     cache.stageVerifySlot(2, v)
-                    cache.stageVerifySlot(3, a)
+                    cache.stageVerifySlot(3, stagedG!)
                     cache.stageVerifySlot(4, b)
                     cache.stageVerifySlot(5, convInput!)
                     cache.stageVerifySlot(6, finalState)
@@ -3267,7 +3278,8 @@ enum Qwen35Language {
             let scopedRowExact =
                 !exactRowVerifier && B == 1 && (2...8).contains(S)
                 && FlashVerificationScope.usesRowExactVerification(inputShape: inputs.shape, site: "gdn")
-            if scopedRowExact, fuseDecodeInputProjections,
+            if (exactRowVerifier || scopedRowExact), fuseDecodeInputProjections,
+                RuntimeEnvironment.value("VMLX_GDN_BATCHED_TAIL") != "0",
                 type(of: outProj) == QuantizedLinear.self,
                 let gated = Qwen4ExpCompiledGDNInputs.callTailGated(
                     output: out, gate: z, sigmoidGate: norm.sigmoidGate, normWeight: norm.weight,
@@ -3959,12 +3971,25 @@ enum Qwen35Language {
             return true
         }
 
+        private static let prefixKeptRowsLock = NSLock()
+        nonisolated(unsafe) private static var prefixKeptRowsCache: [Int: MLXArray] = [:]
+
+        private static func prefixKeptRows(_ n: Int) -> MLXArray {
+            prefixKeptRowsLock.lock()
+            defer { prefixKeptRowsLock.unlock() }
+            if let existing = prefixKeptRowsCache[n] { return existing }
+            let arr = MLXArray(Array(0 ..< n).map(Int32.init))
+            prefixKeptRowsCache[n] = arr
+            return arr
+        }
+
         /// Commit for the STAGED (compile-compatible) verify: the forward
         /// left cache[0]/cache[1]/offset untouched and wrote everything
         /// into the staging slots. Runs on EVERY staged cycle — a full
         /// accept just adopts the staged final state; a partial accept
         /// replays the accepted rows from the still-intact pre-verify
-        /// state in cache[1].
+        /// state in cache[1] using the state-only commit kernel (skipping
+        /// `computeGatedDeltaG`, `q` reads, and `y` writes).
         func commitVerifyStaged(
             cache: MambaCache, acceptedInputs: Int, blockLength: Int
         ) -> Bool {
@@ -3979,23 +4004,52 @@ enum Qwen35Language {
                 let q = slots[0]!
                 let k = slots[1]!
                 let v = slots[2]!
-                let a = slots[3]!
+                let g = slots[3]!
                 let b = slots[4]!
                 let convInput = slots[5]!
                 // Pre-verify state: still exactly what the verify forward
                 // started from, because the staged forward never wrote it.
                 let initialState: MLXArray? = cache[1]
+                #if canImport(Metal)
+                if RuntimeEnvironment.value("VMLX_GDN_STATE_ONLY_COMMIT") != "0",
+                    k.dim(0) == 1, k.dim(3) >= 32, k.dim(3) % 32 == 0,
+                    Device.defaultDevice().deviceType == .gpu,
+                    !NativeMTPVerifierStatePolicy.shouldRoundGDNStateEachVerifierStep
+                {
+                    var st = initialState
+                        ?? MLXArray.zeros([1, v.dim(2), v.dim(3), k.dim(3)], dtype: .float32)
+                    if st.dtype != .float32 { st = st.asType(.float32) }
+                    cache[1] = vlmGatedDeltaCommitTree(
+                        k: k, v: v, g: g, b: b, state: st,
+                        keptRows: Self.prefixKeptRows(n), keepCount: n)
+                } else {
+                    let (_, prefixState) = gatedDeltaUpdate(
+                        q: q[0..., ..<n, 0..., 0...],
+                        k: k[0..., ..<n, 0..., 0...],
+                        v: v[0..., ..<n, 0..., 0...],
+                        a: g[0..., ..<n, 0...],
+                        b: b[0..., ..<n, 0...],
+                        aLog: aLog,
+                        dtBias: dtBias,
+                        precomputedG: g[0..., ..<n, 0...],
+                        state: initialState,
+                        mask: nil)
+                    cache[1] = prefixState
+                }
+                #else
                 let (_, prefixState) = gatedDeltaUpdate(
                     q: q[0..., ..<n, 0..., 0...],
                     k: k[0..., ..<n, 0..., 0...],
                     v: v[0..., ..<n, 0..., 0...],
-                    a: a[0..., ..<n, 0...],
+                    a: g[0..., ..<n, 0...],
                     b: b[0..., ..<n, 0...],
                     aLog: aLog,
                     dtBias: dtBias,
+                    precomputedG: g[0..., ..<n, 0...],
                     state: initialState,
                     mask: nil)
                 cache[1] = prefixState
+                #endif
                 if convKernelSize > 1 {
                     let convEnd = convInput.dim(1) - blockLength + n
                     let convStart = max(0, convEnd - max(0, convKernelSize - 1))
@@ -4701,8 +4755,7 @@ enum Qwen35Language {
             recordPrefixCommitStates: Bool = false,
             decisionStateTokenCount: Int? = nil
         ) -> MLXArray {
-            let fuseGDNQKNorm = Self.gdnQKNormEnabled && !recordPrefixCommitStates
-                && !CompiledDecodeTrace.isActive
+            let fuseGDNQKNorm = Self.gdnQKNormEnabled && !CompiledDecodeTrace.isActive
             let r: MLXArray
             if NativeMTPPhaseDiagnostics.enabled {
                 let phase = isLinear ? "vlm_gdn" : "vlm_attention"
@@ -4789,7 +4842,7 @@ enum Qwen35Language {
             _postAttentionLayerNorm.wrappedValue = RMSNorm(
                 dimensions: args.hiddenSize, eps: args.rmsNormEps)
             if args.numExperts > 0 {
-                _mlp.wrappedValue = SparseMoeBlock(args)
+                _mlp.wrappedValue = SparseMoeBlock(args, compileDecodeRegions: true)
             } else {
                 _mlp.wrappedValue = MLP(
                     dimensions: args.hiddenSize,
@@ -5534,6 +5587,19 @@ enum Qwen35Language {
             return resolved
         }
 
+        func nativeMTPPrime(
+            hiddenStates: MLXArray,
+            nextTokenIds: MLXArray,
+            cache: [KVCache]?
+        ) {
+            guard let mtp else { return }
+            _ = mtp.preNormHidden(
+                hiddenStates: hiddenStates,
+                nextTokenIds: nextTokenIds,
+                embedTokens: model.embedTokens,
+                cache: cache)
+        }
+
         func nativeMTPForward(
             hiddenStates: MLXArray,
             nextTokenIds: MLXArray,
@@ -5555,7 +5621,8 @@ enum Qwen35Language {
                     seconds: Date.timeIntervalSinceReferenceDate - blockStart)
 
                 let headStart = Date.timeIntervalSinceReferenceDate
-                let normed = mtp.norm(hidden)
+                let lastHidden = hidden.dim(1) > 1 ? hidden[0..., (-1)..., 0...] : hidden
+                let normed = mtp.norm(lastHidden)
                 let logits = headLogits(normed)
                 MLX.eval(logits)
                 NativeMTPPhaseDiagnostics.record(
@@ -5570,7 +5637,8 @@ enum Qwen35Language {
                 nextTokenIds: nextTokenIds,
                 embedTokens: model.embedTokens,
                 cache: cache)
-            let normed = mtp.norm(hidden)
+            let lastHidden = hidden.dim(1) > 1 ? hidden[0..., (-1)..., 0...] : hidden
+            let normed = mtp.norm(lastHidden)
             let logits = headLogits(normed)
             // Chained drafts feed the head's post-`mtp.norm` output, matching the trunk hidden it was
             // seeded with (see `textOnlyForwardWithHidden`).
@@ -6192,6 +6260,17 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
         }
         guard Self.rowExactVerify else { return body() }
         return FlashVerificationScope.withVerification(inputShape: inputs.shape, operation: body)
+    }
+
+    public func nativeMTPPrime(
+        hiddenStates: MLXArray,
+        nextTokenIds: MLXArray,
+        cache: [KVCache]
+    ) {
+        languageModel.nativeMTPPrime(
+            hiddenStates: hiddenStates,
+            nextTokenIds: nextTokenIds,
+            cache: cache)
     }
 
     public func nativeMTPForward(
