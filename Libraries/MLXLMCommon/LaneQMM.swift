@@ -632,6 +632,7 @@ extension LaneQMM {
     /// matmuls are custom Metal kernels, which MLX launches only on the GPU (elsewhere, Linux included,
     /// the launch is a fatal error). The target stays unmarked, so a later GPU start still installs.
     public static func installForDFlash2Target(_ target: Any) {
+        PrefillQMMNAX.installQuantizedLinearHook()
         guard ProcessInfo.processInfo.environment["VMLX_LANE_QMM"] != "0",
             Device.defaultDevice().deviceType == .gpu,
             let module = target as? Module,
@@ -995,6 +996,12 @@ public final class LaneQuantizedLinear: QuantizedLinear {
                     preboundXSum: boundXSumKernel, preboundMain16: boundMain16Kernel,
                     preboundSK: boundSK)
             }
+        } else if !laneTiled, !Self.propagatePromotedOutput, let biases,
+            let fast = PrefillQMMNAX.matmul(
+                x, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
+        {
+            y = fast
         } else {
             let w = laneTiled ? LaneQMM.untileWeight(weight, bits: bits, group: laneGroup) : weight
             y = quantizedMM(
