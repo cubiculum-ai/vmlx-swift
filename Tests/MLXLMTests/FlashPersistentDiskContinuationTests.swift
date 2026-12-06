@@ -273,15 +273,8 @@ struct FlashPersistentDiskContinuationTests {
                                 let before = model.earlySubmissionCount
                                 let logits = model(MLXArray(ids.map(Int32.init)).reshaped(1, ids.count), cache: cache)
                                 MLX.eval(logits, cache)
-                                // A one-token step submits each layer early when
-                                // enabled. A forward of 2 to 16 rows always does
-                                // (VMLX_QWEN4_EXP_VERIFY_EARLY_SUBMIT, on by default).
-                                // A longer prefill never does.
-                                let submits = (enabled && ids.count == 1)
-                                    || (2 ... 16).contains(ids.count)
-                                let layers = model.config.base.textConfiguration.hiddenLayers
                                 #expect(model.earlySubmissionCount - before ==
-                                    (submits ? layers : 0))
+                                    (enabled && ids.count == 1 ? model.config.base.textConfiguration.hiddenLayers : 0))
                                 observedLogits.append(SubmissionTensor(logits))
                                 observedStates.append(cache.map(SubmissionCache.init))
                             }
@@ -449,13 +442,16 @@ struct FlashPersistentDiskContinuationTests {
         }
     }
 
-    @Test("GDN Q/K and HC norms run on every single-batch route but a recording verify")
+    @Test("GDN Q/K and HC norms run on every single-batch route")
     func gdnQKNormNativeRouting() throws {
         try MLXMetalTestLock.withLock {
             try withFixture(routedBits: [2, 3, 4], gdnHeadDimension: 128,
                             distinctHCNorms: true) { model in
                 model.gdnQKNormEnabled = true
                 model.hcCombineNormEnabled = true
+                // The recording verify fuses them too, unless VMLX_QWEN4_MTP_FUSE_NORMS=0.
+                let verifyFuses = RuntimeEnvironment.value("VMLX_QWEN4_MTP_FUSE_NORMS") != "0"
+                let verifyGDN = verifyFuses ? 1 : 0
                 // One GDN layer and four HC combine pairs per fused forward.
                 let input = MLXArray([Int32(2)]).reshaped(1, 1)
                 let prepared = try model.prepare(
@@ -471,14 +467,14 @@ struct FlashPersistentDiskContinuationTests {
                 let verifyCache = model.newCache(parameters: nil)
                 let verify = model.nativeBackboneMTPVerifyForward(input, cache: verifyCache)
                 MLX.eval(verify.logits, verify.hiddenStates, verifyCache)
-                #expect(model.gdnQKNormCallCount == 2)
-                #expect(model.hcCombineNormCallCount == 8)
+                #expect(model.gdnQKNormCallCount == 2 + verifyGDN)
+                #expect(model.hcCombineNormCallCount == 8 + 4 * verifyGDN)
                 let arCache = model.newCache(parameters: nil)
                 let ar = model.nativeAutoregressiveBackboneForward(input, cache: arCache)
                 MLX.eval(ar.logits, ar.hiddenStates, arCache)
-                #expect(model.gdnQKNormCallCount == 3)
-                #expect(model.hcCombineNormCallCount == 12)
-                // The fused routes equal the unfused verify bit for bit.
+                #expect(model.gdnQKNormCallCount == 3 + verifyGDN)
+                #expect(model.hcCombineNormCallCount == 12 + 4 * verifyGDN)
+                // Every route gives the same rows bit for bit, the verify fused or not.
                 #expect(SubmissionTensor(ar.logits) == SubmissionTensor(verify.logits))
                 #expect(SubmissionTensor(ar.hiddenStates) == SubmissionTensor(verify.hiddenStates))
                 #expect(SubmissionTensor(ar.logits) == SubmissionTensor(seed.logits))

@@ -35,9 +35,11 @@ final class DFlash2DispatchReachabilityTests: XCTestCase {
 
     func testStagedVerificationDoesNotEnableCompilationWithoutPromotedCaches() throws {
         let text = try source("Libraries/MLXLMCommon/SpecDec/DFlash2TokenIterator.swift")
-        let promotionStart = try XCTUnwrap(text.range(of: "if useStagedVerify, HardwareInfo.isCompiledDecodeSupported"))
+        // The promotion's guards may grow (`!hasActivePenalties` came later), so it is found by its first one.
+        let promotionStart = try XCTUnwrap(text.range(of: "if useStagedVerify,"))
         let promotionEnd = try XCTUnwrap(text.range(of: "self.useCompiledVerify = true"))
         let promotion = text[promotionStart.lowerBound..<promotionEnd.upperBound]
+        XCTAssertTrue(promotion.contains("HardwareInfo.isCompiledDecodeSupported"))
         XCTAssertTrue(promotion.contains("VMLX_DFLASH2_COMPILED_VERIFY"))
         XCTAssertTrue(promotion.contains("CompilableKVCache(from: layer"))
         XCTAssertTrue(

@@ -502,8 +502,52 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     /// before the next commit so an unverified draft can never persist.
     private var headChainPairs = 0
 
+    /// Chained heads always take every confirmed pair: their heads read each other's rows at every
+    /// position, so the A/B switch above (for recursive heads) does not apply to them.
     private var canAlignHeadCache: Bool {
-        Self.alignedHeadCacheEnabled && mtpCache.allSatisfy { $0.isTrimmable }
+        (Self.alignedHeadCacheEnabled || usesChainedDrafts) && mtpCache.allSatisfy { $0.isTrimmable }
+    }
+
+    private var usesChainedDrafts: Bool {
+        (model as? any NativeMTPChainedDraftModel)?.nativeMTPUsesChainedDrafts ?? false
+    }
+
+    /// A chained drafter's (hidden, next token) pairs from autoregressive steps (the seed calibration and paused
+    /// stretches), committed in one call when speculation resumes. Chained heads read each other's rows at every
+    /// position, so they keep their whole history, primed prompt included, instead of the fresh head cache a
+    /// recursive head gets at each resume. Bounded: past `chainedPendingLimit` pairs all but the newest are
+    /// committed at once.
+    private var chainedPendingHidden: [MLXArray] = []
+    private var chainedPendingTokens: [MLXArray] = []
+    private static let chainedPendingLimit = 256
+
+    /// A pausing cycle drops its confirmed pairs (it drafts nothing); a chained drafter commits them so its
+    /// history stays whole. Without them (a repair path) the heads start afresh at resume.
+    private mutating func keepChainedHeadsThroughPause(hidden: MLXArray?, tokens: MLXArray?) {
+        guard usesChainedDrafts, !forceAutoregressiveFallback else { return }
+        if let hidden, let tokens {
+            model.nativeMTPPrime(hiddenStates: hidden, nextTokenIds: tokens, cache: mtpCache)
+        } else {
+            mtpCache = model.makeNativeMTPCache()
+            mtpCacheRefreshCount += 1
+        }
+        chainedPendingHidden.removeAll(keepingCapacity: true)
+        chainedPendingTokens.removeAll(keepingCapacity: true)
+    }
+
+    /// Records an autoregressive step's pair for a chained drafter (see `chainedPendingHidden`).
+    private mutating func recordChainedARPair(hidden: MLXArray, token: MLXArray) {
+        guard usesChainedDrafts, !forceAutoregressiveFallback else { return }
+        chainedPendingHidden.append(hidden)
+        chainedPendingTokens.append(token.reshaped(1, 1))
+        guard chainedPendingHidden.count > Self.chainedPendingLimit else { return }
+        let count = chainedPendingHidden.count - 1
+        model.nativeMTPPrime(
+            hiddenStates: concatenated(Array(chainedPendingHidden.prefix(count)), axis: 1),
+            nextTokenIds: concatenated(Array(chainedPendingTokens.prefix(count)), axis: 1),
+            cache: mtpCache)
+        chainedPendingHidden.removeFirst(count)
+        chainedPendingTokens.removeFirst(count)
     }
 
     /// Static so callers can trim without holding a mutating borrow on
@@ -840,12 +884,13 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             hybridSafetyWarmupComplete = true
         }
 
-        let requestsAffineKV: Bool = {
+        let requestsPagedIncompatibleKV: Bool = {
             if effectiveParameters.kvBits != nil { return true }
             if case .affine = effectiveParameters.kvMode { return true }
+            if case .fp8 = effectiveParameters.kvMode { return true }
             return false
         }()
-        if let coordinator = cacheCoordinator, requestsAffineKV {
+        if let coordinator = cacheCoordinator, requestsPagedIncompatibleKV {
             coordinator.setPagedIncompatible(true)
         }
 
@@ -1091,8 +1136,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             totalUnitCount: totalPromptCount, detail: "native-mtp"))
         // Prompt priming (recursive heads only; a block drafter reads the target cache instead).
         let usesBlockDrafts = (model as? any NativeMTPBlockDraftModel)?.nativeMTPUsesBlockDrafts ?? false
+        // A media prompt is primed only by a model whose media prefill folds its chunks too.
+        let primesMedia = (model as? any NativeMTPPromptPrimingModel)?.nativeMTPPrimesMediaPrompts ?? false
         let primer = NativeMTPPromptPrimer.enabled && model is any NativeMTPPromptPrimingModel
-            && !usesBlockDrafts && !inputForPrepare.hasMediaContent
+            && !usesBlockDrafts && (!inputForPrepare.hasMediaContent || primesMedia)
             ? NativeMTPPromptPrimer(model: model, cache: mtpCache) : nil
         // A restored suffix of a media chat continues at the FULL prompt's M-RoPE positions (as
         // TokenIterator does); without this the suffix was positioned from the suffix alone.
@@ -1232,7 +1279,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             }
         }
         let draftStart = NativeMTPClock.now()
-        if !Self.arSafetyDisabled, arSafetySeedStepSec == nil, Self.preservePrimedHeadAcrossShortAR {
+        if !Self.arSafetyDisabled, arSafetySeedStepSec == nil, Self.preservePrimedHeadAcrossShortAR,
+            !usesChainedDrafts
+        {
             // The very next `next()` calls run 2 AR seed steps to time single-token AR before
             // verify cycle #1. Avoid running initial `makeDrafts` (whose proposals would be thrown
             // away on AR step 1) and fold the confirmed bridge pair `(h_n, secondToken)` into the
@@ -1274,8 +1323,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             draftsAreCopy = false
             draftProbabilities = draftBatch.probabilities
             // Keep the confirmed bridge; deeper head rows are speculative.
-            headChainPairs = canAlignHeadCache
-                ? Swift.max(0, draftBatch.tokens.count - 1) : 0
+            headChainPairs = canAlignHeadCache ? draftBatch.speculativeHeadRows : 0
             mtpForwardCount += draftBatch.forwardCount
             materializeSyncTime += draftBatch.materializeSyncTime
             self.mtpDraftTime += NativeMTPClock.now() - draftStart
@@ -2323,25 +2371,31 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
 
         let requested: [MLXArray]
-        let requestedInputIds: [Int32]
+        let requestedInputArray: MLXArray
         if let consumedPrefetch {
             requested = consumedPrefetch.requested
-            requestedInputIds = recordMaterializeSync {
-                consumedPrefetch.requestedInputArray.asArray(Int32.self)
-            }
+            requestedInputArray = consumedPrefetch.requestedInputArray
         } else {
             requested = [primary] + drafts
-            // ONE batched materialization for every id this cycle needs. The old
-            // per-element `.item()` map cost one full pipeline drain per token,
-            // and the replay/audit/pending paths below each re-materialized the
-            // same ids again — 6-9 drains per verify cycle, which the sustained-D1
-            // measurement showed dominating the whole cycle cost (5.4s of
-            // materialize sync against 3.1s of actual forwards over 154 cycles).
-            requestedInputIds = recordMaterializeSync {
-                stacked(requested.map { $0.reshaped(-1) }).asArray(Int32.self)
-            }
+            // Keep requested token ids on-graph so the verifier forward can be submitted
+            // immediately (`asyncEval`) without draining the pending draft GPU pipeline first.
+            // `VMLX_MTP_LAZY_VERIFY_SUBMIT=0` restores the pre-submit sync for A/B.
+            requestedInputArray = stacked(requested.map { $0.reshaped(-1) })
+                .asType(.int32)
+                .reshaped(requested.count)
         }
-        let input = MLXArray(requestedInputIds).reshaped(1, requested.count)
+        var cachedRequestedInputIds: [Int32]? = nil
+        let lazyVerifySubmit = RuntimeEnvironment.value("VMLX_MTP_LAZY_VERIFY_SUBMIT") != "0"
+        let input: MLXArray
+        if !lazyVerifySubmit {
+            let hostIds = recordMaterializeSync {
+                requestedInputArray.asArray(Int32.self)
+            }
+            cachedRequestedInputIds = hostIds
+            input = MLXArray(hostIds).reshaped(1, requested.count)
+        } else {
+            input = requestedInputArray.reshaped(1, requested.count)
+        }
         let replayChunkCommit = !stagedVerify
             && Self.requiresChunkTokenReplayRepair(
                 cache,
@@ -2422,17 +2476,34 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         chunkVerifierCount += 1
 
         let sampleStart = NativeMTPClock.now()
-        let fastSampled = sampledTopKDecision(logits: verifier.logits, draftTokenIds:
-            requestedInputIds.dropFirst().map(Int.init))
-        guard let verifyDecision = fastSampled ?? Self.verifyDrafts(
+        var resolvedRequestedInputIds: [Int32]? = cachedRequestedInputIds
+        let fastSampled = sampledTopKDecision(
             logits: verifier.logits,
-            drafts: drafts,
-            draftTokenIds: requestedInputIds.dropFirst().map(Int.init),
-            draftProbabilities: draftProbabilities,
-            sampler: sampler,
-            speculativeSampler: speculativeSampler,
-            processor: processor)
-        else {
+            requestedInputArray: requestedInputArray,
+            requestedInputIds: &resolvedRequestedInputIds)
+        let verifyDecisionOrNil: VerifyDecision?
+        if let fastSampled {
+            verifyDecisionOrNil = fastSampled
+        } else {
+            verifyDecisionOrNil = Self.verifyDrafts(
+                logits: verifier.logits,
+                drafts: drafts,
+                requestedInputArray: requestedInputArray,
+                requestedInputIds: &resolvedRequestedInputIds,
+                draftProbabilities: draftProbabilities,
+                sampler: sampler,
+                speculativeSampler: speculativeSampler,
+                processor: processor)
+        }
+        let requestedInputIds: [Int32]
+        if let existing = resolvedRequestedInputIds {
+            requestedInputIds = existing
+        } else {
+            requestedInputIds = recordMaterializeSync {
+                requestedInputArray.asArray(Int32.self)
+            }
+        }
+        guard let verifyDecision = verifyDecisionOrNil else {
             if let checkpoint {
                 let restoreStart = NativeMTPClock.now()
                 checkpoint.restore(into: &cache)
@@ -2745,7 +2816,10 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             accepted: accepted,
             preserveConfirmedHead: canPreserveHead)
         if forceAutoregressiveFallback || arSafetyPaused {
-            if arSafetyPaused, arSafetyCalibrationRemaining > 0,
+            if usesChainedDrafts {
+                keepChainedHeadsThroughPause(hidden: alignedCommitHidden, tokens: alignedCommitTokens)
+                arPreservingHeadCache = false
+            } else if arSafetyPaused, arSafetyCalibrationRemaining > 0,
                 Self.preservePrimedHeadAcrossShortAR, canPreserveHead
             {
                 let primeStart = NativeMTPClock.now()
@@ -2822,8 +2896,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             // Levels beyond the first append speculative rows to the head
             // cache; record how many so the next cycle trims them before
             // committing confirmed pairs over the top.
-            headChainPairs = canAlignHeadCache
-                ? Swift.max(0, draftBatch.tokens.count - 1) : 0
+            headChainPairs = canAlignHeadCache ? draftBatch.speculativeHeadRows : 0
             mtpForwardCount += draftBatch.forwardCount
             materializeSyncTime += draftBatch.materializeSyncTime
             mtpDraftTime += NativeMTPClock.now() - draftStart
@@ -3213,11 +3286,13 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         arSafetyProbeCyclesRemaining = 0
         arSafetyProbeStartedAt = nil
         windowsSinceUpperProbe = 0
-        if !preserveConfirmedHead {
+        // Chained heads keep their history: the next cycle simply drafts fewer tokens. Other heads keep
+        // theirs when the committed cycle allows it (`canPreserveHeadOnAdaptiveDemotion`).
+        if !usesChainedDrafts, !preserveConfirmedHead {
             mtpCache = model.makeNativeMTPCache()
             mtpCacheRefreshCount += 1
-            headChainPairs = 0
         }
+        headChainPairs = 0
         RuntimeDiagnostics.write(Data(
             "[NativeMTP] ar_safety depth=\(previous)->\(currentDepth) reason=\(reason)\n".utf8))
     }
@@ -3346,9 +3421,21 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         hidden: MLXArray, nextToken: MLXArray, probe: Bool, resumeDepth: Int? = nil,
         preserveHeadCache: Bool = false
     ) {
-        // Same re-prime the depth controller uses on every depth change unless
-        // short AR seed / calibration kept the aligned head cache current.
-        if !preserveHeadCache {
+        // Same re-prime the depth controller uses on every depth change, unless
+        // short AR seed / calibration kept the aligned head cache current: a
+        // fresh head cache, drafts from the current hidden. Drafts are only
+        // proposals — verification owns every emitted token — so a cold head
+        // cache can only cost acceptance, never correctness. A chained drafter
+        // instead commits the autoregressive steps' pairs it missed and keeps
+        // its history (`chainedPendingHidden`).
+        var draftHidden = hidden
+        var draftToken = nextToken
+        if usesChainedDrafts, !chainedPendingHidden.isEmpty {
+            draftHidden = concatenated(chainedPendingHidden, axis: 1)
+            draftToken = concatenated(chainedPendingTokens, axis: 1)
+            chainedPendingHidden.removeAll(keepingCapacity: true)
+            chainedPendingTokens.removeAll(keepingCapacity: true)
+        } else if !preserveHeadCache {
             mtpCache = model.makeNativeMTPCache()
             mtpCacheRefreshCount += 1
         }
@@ -3368,8 +3455,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let draftStart = NativeMTPClock.now()
         let draftBatch = Self.makeDrafts(
             model: model,
-            hidden: hidden,
-            nextToken: nextToken,
+            hidden: draftHidden,
+            nextToken: draftToken,
             mtpCache: mtpCache,
             targetCache: cache,
             depth: currentDepth,
@@ -3380,8 +3467,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
-        headChainPairs = canAlignHeadCache
-            ? Swift.max(0, draftBatch.tokens.count - 1) : 0
+        headChainPairs = canAlignHeadCache ? draftBatch.speculativeHeadRows : 0
         mtpForwardCount += draftBatch.forwardCount
         materializeSyncTime += draftBatch.materializeSyncTime
         mtpDraftTime += NativeMTPClock.now() - draftStart
@@ -3838,6 +3924,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let stepEnd = NativeMTPClock.now()
         let stepSec = lastARStepWallEnd.map { stepEnd - $0 } ?? (stepEnd - verifyStart)
         lastARStepWallEnd = stepEnd
+        recordChainedARPair(hidden: Self.lastHidden(output.hiddenStates), token: token)
         arSafetyAfterARStep(
             stepSec: stepSec,
             hidden: Self.lastHidden(output.hiddenStates),
@@ -4032,6 +4119,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 speculativeRows: headChainPairs,
                 requiresRepair: false))
         if forceAutoregressiveFallback || arSafetyPaused {
+            keepChainedHeadsThroughPause(hidden: alignedCommitHidden, tokens: alignedCommitTokens)
             drafts.removeAll(keepingCapacity: true)
             draftsAreCopy = false
             draftProbabilities.removeAll(keepingCapacity: true)
@@ -4058,8 +4146,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         drafts = draftBatch.tokens
         draftsAreCopy = false
         draftProbabilities = draftBatch.probabilities
-        headChainPairs = alignHeadHistory
-            ? Swift.max(0, draftBatch.tokens.count - 1) : 0
+        headChainPairs = alignHeadHistory ? draftBatch.speculativeHeadRows : 0
         mtpForwardCount += draftBatch.forwardCount
         materializeSyncTime += draftBatch.materializeSyncTime
         mtpDraftTime += NativeMTPClock.now() - draftStart
@@ -4079,6 +4166,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let probabilities: [MLXArray]
         let forwardCount: Int
         let materializeSyncTime: TimeInterval
+        /// Head-cache rows this draft left that only the iterator can trim: a recursive head's levels
+        /// beyond the first. Chained heads drop their own at their next commit, so theirs is 0.
+        let speculativeHeadRows: Int
     }
 
     static var sampledStagedVerifyEnabled: Bool {
@@ -4087,9 +4177,11 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
     /// Sampled acceptance for the whole verify slab from ONE readback (top-k requests only).
     /// Copy windows have no draft distribution: they are deterministic proposals, q = one-hot.
-    private mutating func sampledTopKDecision(logits: MLXArray, draftTokenIds: [Int])
-        -> VerifyDecision?
-    {
+    private mutating func sampledTopKDecision(
+        logits: MLXArray,
+        requestedInputArray: MLXArray,
+        requestedInputIds: inout [Int32]?
+    ) -> VerifyDecision? {
         guard !speculativeSampler.isGreedy, processor == nil, let filter = topKAcceptance,
             draftsAreCopy || draftProbabilities.count == drafts.count
         else { return nil }
@@ -4102,11 +4194,24 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             let q = concatenated(
                 draftProbabilities.map { $0.reshaped(1, -1) }, axis: 0)  // [D, V]
             qKept = takeAlong(q, ids[0 ..< drafts.count, 0...], axis: -1)
-            let d = MLXArray(draftTokenIds.map(Int32.init)).reshaped(-1, 1)
+            let d: MLXArray
+            if let hostIds = requestedInputIds {
+                d = MLXArray(Array(hostIds.dropFirst())).reshaped(-1, 1)
+            } else {
+                d = requestedInputArray[1...].reshaped(-1, 1)
+            }
             qDraft = takeAlong(q, d, axis: -1)
         }
         let syncStart = NativeMTPClock.now()
-        MLX.eval([ids, logprobs] + [qKept, qDraft].compactMap { $0 })
+        var toEval: [MLXArray] = [ids, logprobs]
+        if let qKept { toEval.append(qKept) }
+        if let qDraft { toEval.append(qDraft) }
+        if requestedInputIds == nil { toEval.append(requestedInputArray) }
+        MLX.eval(toEval)
+        if requestedInputIds == nil {
+            requestedInputIds = requestedInputArray.asArray(Int32.self)
+        }
+        let draftTokenIds = (requestedInputIds ?? []).dropFirst().map(Int.init)
         let idRows = ids.asArray(Int32.self)
         let lpRows = logprobs.asArray(Float.self)
         let qKeptHost = qKept?.asType(.float32).asArray(Float.self)
@@ -4151,7 +4256,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
     private static func verifyDrafts(
         logits: MLXArray,
         drafts: [MLXArray],
-        draftTokenIds: [Int],
+        requestedInputArray: MLXArray,
+        requestedInputIds: inout [Int32]?,
         draftProbabilities: [MLXArray],
         sampler: LogitSampler,
         speculativeSampler: SpeculativeSamplingController,
@@ -4164,9 +4270,13 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             if processor == nil {
                 guard let batch = batchedGreedyTargetTokenIds(
                     logits: logits,
-                    count: drafts.count + 1)
+                    count: drafts.count + 1,
+                    requestedInputArray: requestedInputIds == nil ? requestedInputArray : nil)
                 else {
                     return nil
+                }
+                if let hostRequested = batch.requestedInputIds {
+                    requestedInputIds = hostRequested
                 }
                 sampled = batch.tokens
                 sampledIDs = batch.tokenIds
@@ -4184,13 +4294,28 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                         speculativeSampler: speculativeSampler,
                         processor: &verifyProcessor)
                     let syncStart = NativeMTPClock.now()
-                    MLX.eval(sample.token)
+                    if index == 0, requestedInputIds == nil {
+                        MLX.eval(sample.token, requestedInputArray)
+                        requestedInputIds = requestedInputArray.asArray(Int32.self)
+                    } else {
+                        MLX.eval(sample.token)
+                    }
                     tokenRows.append(sample.token)
                     tokenIDs.append(sample.token.item(Int.self))
                     materializeSyncTime += NativeMTPClock.now() - syncStart
                 }
                 sampled = tokenRows
                 sampledIDs = tokenIDs
+            }
+            let draftTokenIds: [Int]
+            if let hostIds = requestedInputIds {
+                draftTokenIds = hostIds.dropFirst().map(Int.init)
+            } else {
+                let syncStart = NativeMTPClock.now()
+                let hostIds = requestedInputArray.asArray(Int32.self)
+                requestedInputIds = hostIds
+                materializeSyncTime += NativeMTPClock.now() - syncStart
+                draftTokenIds = hostIds.dropFirst().map(Int.init)
             }
 
             var accepted = 0
@@ -4221,6 +4346,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         }
 
         var materializeSyncTime: TimeInterval = 0
+        let draftTokenIds: [Int]
+        if let hostIds = requestedInputIds {
+            draftTokenIds = hostIds.dropFirst().map(Int.init)
+        } else {
+            let syncStart = NativeMTPClock.now()
+            let hostIds = requestedInputArray.asArray(Int32.self)
+            requestedInputIds = hostIds
+            materializeSyncTime += NativeMTPClock.now() - syncStart
+            draftTokenIds = hostIds.dropFirst().map(Int.init)
+        }
         var targetProbabilities: [MLXArray] = []
         targetProbabilities.reserveCapacity(drafts.count + 1)
         var verifyProcessor = processor
@@ -4362,7 +4497,40 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
                 tokens: tokens,
                 probabilities: probabilities,
                 forwardCount: 1,
-                materializeSyncTime: NativeMTPClock.now() - syncStart)
+                materializeSyncTime: NativeMTPClock.now() - syncStart,
+                speculativeHeadRows: 0)
+        }
+        // Chained heads (Granite Docling) commit the confirmed pairs and draft the whole path in one
+        // call. Each head's draft token comes from the iterator's sampler, as a recursive head's does,
+        // so sampled acceptance keeps its q distributions and the processor sees every draft.
+        if let chained = model as? any NativeMTPChainedDraftModel, chained.nativeMTPUsesChainedDrafts {
+            var tokens: [MLXArray] = []
+            var probabilities: [MLXArray] = []
+            var materializeSyncTime: TimeInterval = 0
+            var draftProcessor = processor
+            let forwardCount = chained.nativeMTPChainDraft(
+                hiddenStates: hidden, nextTokenIds: nextToken.reshaped(1, -1), depth: depth, cache: mtpCache
+            ) { logits in
+                let draft = Self.sampleLast(
+                    logits: logits,
+                    sampler: sampler,
+                    speculativeSampler: speculativeSampler,
+                    processor: &draftProcessor)
+                let syncStart = NativeMTPClock.now()
+                asyncEval(draft.token)
+                materializeSyncTime += NativeMTPClock.now() - syncStart
+                tokens.append(draft.token)
+                if !speculativeSampler.isGreedy {
+                    probabilities.append(draft.probabilities)
+                }
+                return draft.token
+            }
+            return DraftBatch(
+                tokens: tokens,
+                probabilities: probabilities,
+                forwardCount: forwardCount,
+                materializeSyncTime: materializeSyncTime,
+                speculativeHeadRows: 0)
         }
         var tokens: [MLXArray] = []
         tokens.reserveCapacity(depth)
@@ -4428,7 +4596,8 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
             tokens: tokens,
             probabilities: probabilities,
             forwardCount: forwardCount,
-            materializeSyncTime: materializeSyncTime)
+            materializeSyncTime: materializeSyncTime,
+            speculativeHeadRows: Swift.max(0, tokens.count - 1))
     }
 
     private static func canCommitVerifierCache(_ cache: [KVCache]) -> Bool {
@@ -4580,8 +4749,9 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
 
     private static func batchedGreedyTargetTokenIds(
         logits: MLXArray,
-        count: Int
-    ) -> (tokens: [MLXArray], tokenIds: [Int], materializeSyncTime: TimeInterval)? {
+        count: Int,
+        requestedInputArray: MLXArray? = nil
+    ) -> (tokens: [MLXArray], tokenIds: [Int], requestedInputIds: [Int32]?, materializeSyncTime: TimeInterval)? {
         guard count > 0,
               logits.ndim >= 3,
               logits.shape.count >= 2,
@@ -4593,11 +4763,16 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         let candidateLogits = logits[0..., 0 ..< count, 0...]
         let tokenBatch = argMax(candidateLogits, axis: -1).asType(.int32)
         let syncStart = NativeMTPClock.now()
-        MLX.eval(tokenBatch)
+        if let requestedInputArray {
+            MLX.eval(tokenBatch, requestedInputArray)
+        } else {
+            MLX.eval(tokenBatch)
+        }
         guard tokenBatch.size == count else {
             return nil
         }
         let tokenIds = tokenBatch.reshaped(-1).asArray(Int32.self).map { Int($0) }
+        let hostRequestedIds = requestedInputArray?.asArray(Int32.self)
         guard tokenIds.count == count else {
             return nil
         }
@@ -4606,6 +4781,7 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         return (
             tokens: tokens,
             tokenIds: tokenIds,
+            requestedInputIds: hostRequestedIds,
             materializeSyncTime: materializeSyncTime)
     }
 
