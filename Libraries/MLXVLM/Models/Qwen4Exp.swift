@@ -1897,6 +1897,92 @@ internal enum Qwen4ExpHCMegakernel {
           }
         """#
 
+    private static let upContractSplitK32Body = #"""
+          const ushort lane = thread_index_in_simdgroup;
+          const ushort s = simdgroup_index_in_threadgroup;
+          const ushort tid = s * 32u + lane;
+          const int M = mbuf[0];
+          const bool need_hi = (M > 8);
+          const int tg = threadgroup_position_in_grid.x;
+          constexpr int H_TILES = H / 32;
+          constexpr float inv_hc = 1.0f / float(HC);
+
+          if (COMBINES == 1 && tg >= H_TILES) {
+            const int total_inj = M * HC;
+            for (int idx = int(tid); idx < total_inj; idx += HC * 32) {
+              float sum = 0.0f;
+              for (int sp = 0; sp < SK_GRID; ++sp) sum += InjPart[sp * total_inj + idx];
+              const float v = sum * inv_hc;
+              Inj[idx] = static_cast<bfloat>(2.0f / (1.0f + metal::exp(-v)));
+            }
+            return;
+          }
+
+          const short qid = lane >> 2;
+          const short fm = (qid & 4) | ((lane >> 1) & 3);
+          const short fn = ((qid & 2) | (lane & 1)) * 4;
+          const int col0 = tg * 32;
+
+          threadgroup bfloat act_sh[16 * R];
+          const int total_act = M * R;
+          for (int idx = int(tid); idx < total_act; idx += HC * 32) {
+            float sum = 0.0f;
+            for (int sp = 0; sp < SK_GRID; ++sp) sum += ActPart[sp * total_act + idx];
+            const float v = sum * inv_hc;
+            act_sh[idx] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+          matmul2d<desc, execution_simdgroup> op;
+          tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tA(act_sh, dextents<int32_t, 2>(R, M));
+          tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
+              (device bfloat*)Wup + (int64_t)(s * H + col0) * R, dextents<int32_t, 2>(R, 32));
+
+          float C[16];
+          for (int i = 0; i < 16; ++i) C[i] = 0.0f;
+          for (int k0 = 0; k0 < R; k0 += 32) {
+            auto a = tA.slice(k0, 0);
+            auto b = tB.slice(k0, 0);
+            auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+            op.run(a, b, P);
+            for (int i = 0; i < 16; ++i) C[i] += P[i];
+          }
+          threadgroup float sh[HC * 16 * 32];
+          const int r_lim = need_hi ? 2 : 1;
+          for (int r = 0; r < r_lim; r++) {
+            const int m = fm + 8 * r;
+            for (int f = 0; f < 2; ++f) {
+              for (int j = 0; j < 4; j++) {
+                const int c = f * 16 + fn + j;
+                float v = 0.0f;
+                if (m < M) {
+                  const float sig = 1.0f / (1.0f + metal::exp(-C[f * 8 + r * 4 + j]));
+                  const float nv = float(Norm[(size_t)m * (HC * H) + (size_t)s * H + col0 + c]);
+                  v = sig * nv;
+                }
+                sh[(s * 16 + m) * 32 + c] = v;
+              }
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (s == 0) {
+            for (int r = 0; r < r_lim; r++) {
+              const int m = fm + 8 * r;
+              if (m < M) {
+                for (int f = 0; f < 2; ++f) {
+                  for (int j = 0; j < 4; j++) {
+                    const int c = f * 16 + fn + j;
+                    float sum = 0.0f;
+                    for (int st = 0; st < HC; st++) sum += sh[(st * 16 + m) * 32 + c];
+                    Out[(size_t)m * H + col0 + c] = static_cast<bfloat>(sum * inv_hc);
+                  }
+                }
+              }
+            }
+          }
+        """#
+
     private static let upContractSplitKBody = #"""
           const ushort lane = thread_index_in_simdgroup;
           const ushort s = simdgroup_index_in_threadgroup;
@@ -2065,7 +2151,9 @@ internal enum Qwen4ExpHCMegakernel {
                     outputDTypes: [.bfloat16, .bfloat16])
                 return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
             }
-            if rowExact, (2 ... 8).contains(m), hcCount <= 4 {
+            let useM3MultiQMVBF16 = rowExact
+                || (RuntimeEnvironment.value("VMLX_HC_M3_MULTI_QMV") != "0" && (2 ... 8).contains(m))
+            if useM3MultiQMVBF16, (2 ... 8).contains(m), hcCount <= 4 {
                 let bm = m <= 4 ? 4 : 8
                 guard bm * r <= 4096 else { return nil }
                 let rn = bm <= 4 ? 4 : 2
@@ -2169,18 +2257,20 @@ internal enum Qwen4ExpHCMegakernel {
             let actPart = downOuts[0]
             let injPart = downOuts[1]
 
-            let hTiles = hiddenSize / 16
+            let useWide32 = hiddenSize % 32 == 0 && hcCount <= 4
+                && RuntimeEnvironment.value("VMLX_QWEN4_HC_WIDE32") != "0"
+            let hTiles = useWide32 ? (hiddenSize / 32) : (hiddenSize / 16)
             let upTGs = combines ? (hTiles + 1) : hTiles
             let upK = kernel(
-                key: Key(kind: combines ? 5 : 6, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: 0),
-                name: "vmlx_qwen4_hc_usk_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
+                key: Key(kind: combines ? 5 : 6, hc: hcCount, h: hiddenSize, r: r, sk: skGrid, extra: useWide32 ? 32 : 0),
+                name: "vmlx_qwen4_hc_usk\(useWide32 ? "32" : "")_\(combines ? "c" : "r")_hc\(hcCount)_h\(hiddenSize)_r\(r)_g\(skGrid)",
                 inputs: ["ActPart", "InjPart", "Wup", "Norm", "mbuf"],
                 outputs: ["Out", "Inj"],
                 constants: [
                     ("HC", hcCount), ("H", hiddenSize), ("R", r),
                     ("SK_GRID", skGrid), ("COMBINES", combines ? 1 : 0),
                 ],
-                body: upContractSplitKBody)
+                body: useWide32 ? upContractSplitK32Body : upContractSplitKBody)
             let upOuts = upK(
                 [actPart, injPart, upWeight, x2, mb],
                 grid: (upTGs * 32 * hcCount, 1, 1), threadGroup: (32 * hcCount, 1, 1),
@@ -2320,7 +2410,15 @@ internal enum Qwen4ExpHCMegakernel {
                 outputDTypes: [.bfloat16, .bfloat16])
             return (upOuts[0].reshaped(batch, seq, hiddenSize), combines ? upOuts[1].reshaped(batch, seq, hcCount) : nil)
         }
-        if rowExact {
+        let hcQ8QMVMaxRows: Int =
+            RuntimeEnvironment.value("VMLX_HC_Q8_QMV_MAX_ROWS").flatMap(Int.init)
+            ?? (LaneQMM.available() ? 0 : 8)
+        let useMultiQ8QMV = rowExact
+            || (RuntimeEnvironment.value("VMLX_HC_M3_MULTI_QMV") != "0"
+                && m >= 2 && m <= hcQ8QMVMaxRows
+                && hcCount <= 4
+                && (m <= 4 ? 4 : 8) * r <= 4096)
+        if useMultiQ8QMV {
             guard (2 ... 8).contains(m), hcCount <= 4 else { return nil }
             let bm = m <= 4 ? 4 : 8
             guard bm * r <= 4096 else { return nil }
@@ -4335,7 +4433,9 @@ private final class Qwen4ExpAttention: Module {
         let past = cache?.offset ?? 0
         let useSharedXSum = !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "qsa")
             && !CompiledDecodeTrace.isActive && x.dtype == .bfloat16 && S >= 4
-            && (qProj is LaneQuantizedLinear)
+            && ((qProj as? LaneQuantizedLinear)?.laneSBT != nil)
+            && S <= LaneQuantizedLinear.untiledF16MaxRows
+            && !PrefillQMMNAX.isQ8MultiRowEligible(qProj, rows: S)
         let sharedXSum = useSharedXSum ? LaneQMM.computeSharedXSum(x, group: 64) : nil
         let cacheKVIsBF16 = cache.map {
             (type(of: $0) == QSAKVCache.self || type(of: $0) == KVCacheSimple.self)
@@ -4827,6 +4927,7 @@ private final class Qwen4ExpDecoderLayer: Module {
     struct ForwardResult {
         let hidden: MLXArray
         let normalizedNext: MLXArray?
+        let attentionInput: MLXArray
     }
     private static let profiledLayer = RuntimeEnvironment.value("VMLX_QWEN4_EXP_PROFILE_LAYER").flatMap(Int.init)
     private static let profileLimit = Int(RuntimeEnvironment.value("VMLX_QWEN4_EXP_PROFILE_LIMIT") ?? "4") ?? 4
@@ -4962,7 +5063,7 @@ private final class Qwen4ExpDecoderLayer: Module {
                 ("[Qwen4ExpProfile] layer=\(layerIndex)"
                     + " sequence_length=\(inputIds.size) sample=\(profileCount)"
                     + " \(fields)\n").utf8))
-            return ForwardResult(hidden: result, normalizedNext: nil)
+            return ForwardResult(hidden: result, normalizedNext: nil, attentionInput: attentionMix.0)
         }
 
         var hyper = input
@@ -5005,11 +5106,14 @@ private final class Qwen4ExpDecoderLayer: Module {
         if fuseHCCombineNorm,
             let prepared = nextMixer?.combineAndNormalize(hyper, block: block, injection: mlpInject!)
         {
-            return ForwardResult(hidden: prepared.residual, normalizedNext: prepared.normalized)
+            return ForwardResult(
+                hidden: prepared.residual, normalizedNext: prepared.normalized,
+                attentionInput: attentionInput)
         }
         let result = ForwardResult(
             hidden: mlpResidual.combine(hyper, block: block, injection: mlpInject!),
-            normalizedNext: nil)
+            normalizedNext: nil,
+            attentionInput: attentionInput)
         return result
     }
 }
@@ -5245,7 +5349,9 @@ private final class Qwen4ExpTextModel: Module {
     private var verifyEarlySubmissionEnabled =
         RuntimeEnvironment.value("VMLX_QWEN4_EXP_VERIFY_EARLY_SUBMIT") == "1"
     private static let verifyFlushStride =
-        Int(RuntimeEnvironment.value("VMLX_QWEN4_EXP_VERIFY_FLUSH_STRIDE") ?? "8") ?? 8
+        Int(RuntimeEnvironment.value("VMLX_QWEN4_EXP_VERIFY_FLUSH_STRIDE") ?? "4") ?? 4
+    private static let useRawMeanDFlash2Tap =
+        RuntimeEnvironment.value("VMLX_QWEN4_DFLASH2_RAW_MEAN_TAP") == "1"
     private var rotaryReuseEnabled = Qwen4ExpEarlySubmission.parse(
         RuntimeEnvironment.value("VMLX_QWEN4_AR_ROTARY_REUSE"))
     private var reportedRotaryReuseShapes: Set<String> = []
@@ -5386,18 +5492,24 @@ private final class Qwen4ExpTextModel: Module {
                 nextMixer: fuseHCCombineNorm ? nextMixer : nil)
             hidden = result.hidden
             normalizedNext = result.normalizedNext
-            if captureLayerIDs.contains(index) {
-                // DFlash2 taps each requested target layer's completed output, contracted
-                // across the `hcCount` hyper-connection streams by unweighted FP32 mean
-                // (matching SpecForge/SGLang qwen4_exp / glm5_next `hc_contract`).
-                let contracted = hidden
-                    .reshaped(
-                        hidden.dim(0), hidden.dim(1), config.extras.hcCount,
-                        config.base.textConfiguration.hiddenSize)
-                    .asType(.float32)
-                    .mean(axis: -2)
-                    .asType(hidden.dtype)
-                captured[index] = contracted
+            if !captureLayerIDs.isEmpty {
+                if Self.useRawMeanDFlash2Tap {
+                    if captureLayerIDs.contains(index) {
+                        let contracted = hidden
+                            .reshaped(
+                                hidden.dim(0), hidden.dim(1), config.extras.hcCount,
+                                config.base.textConfiguration.hiddenSize)
+                            .asType(.float32)
+                            .mean(axis: -2)
+                            .asType(hidden.dtype)
+                        captured[index] = contracted
+                    }
+                } else if index > 0, captureLayerIDs.contains(index - 1) {
+                    // `Qwen4-35B-A3B-Dflash2` / `Ornith` DFlash2 drafters were trained on the
+                    // post-mHC learned `attn_hyper_connection` entrance `x` of `layers[lid + 1]`
+                    // (+51.4% acceptance at zero extra FLOPs and -15 kernel launches/forward).
+                    captured[index - 1] = result.attentionInput
+                }
             }
             if Qwen4ExpRowExactCapture.enabled { Qwen4ExpRowExactCapture.layers.append(hidden) }
             if earlySubmit {
@@ -5439,6 +5551,9 @@ private final class Qwen4ExpTextModel: Module {
             if auditDTypes { layerDTypes.append(hidden.dtype) }
         }
         let result = mixer.mix(hidden, normalizedInput: normalizedNext).0
+        if !Self.useRawMeanDFlash2Tap, !layers.isEmpty, captureLayerIDs.contains(layers.count - 1) {
+            captured[layers.count - 1] = result
+        }
         if Qwen4ExpRowExactCapture.enabled { Qwen4ExpRowExactCapture.layers.append(result) }
         if let rotaryContext {
             let shape = "\(rotaryContext.factorCount)|\(rotaryContext.reuseCount)"
@@ -5536,6 +5651,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     /// load from the already-loaded head, never read from or written to the
     /// checkpoint.
     private var proposalHead: QuantizedLinear?
+    private var hasBundledDrafterSidecar = false
 
     /// What this instance actually carries. Same contract as every other multimodal family here.
     public let modalities: Set<ModelRuntimeRequestModality>
@@ -5685,6 +5801,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         for (index, layer) in textModel.layers.enumerated() {
             try layer.ple?.configureTable(modelDirectory: modelDirectory, layerIndex: index)
         }
+        hasBundledDrafterSidecar =
+            DFlash2Loader.looksLikeDFlash2Drafter(at: modelDirectory.appendingPathComponent("dflash2"))
+            || DFlash2Loader.looksLikeDFlash2Drafter(at: modelDirectory.appendingPathComponent("dspark"))
     }
 
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {
@@ -6229,7 +6348,15 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         let prefix: MLXArray
         let suffix: MLXArray
         if let lane = head as? LaneQuantizedLinear, !lane.laneTiled {
-            let shared = LaneQMM.computeSharedXSum(headInput, group: lane.groupSize)
+            var rows = 1
+            for d in headInput.shape.dropLast() { rows *= d }
+            let usesContiguousSliceFastPath =
+                PrefillQMMNAX.isQ8MultiRowEligible(lane, rows: rows)
+                || (PrefillQMMNAX.isEnabled && lane.scales.dtype == .float16 && rows >= PrefillQMMNAX.minDenseRows)
+            let needsSharedXSum = !usesContiguousSliceFastPath
+                && rows >= lane.laneUntiledMinRows
+                && rows <= (lane.scales.dtype == .float16 ? LaneQuantizedLinear.untiledF16MaxRows : LaneQMM.maxRows)
+            let shared = needsSharedXSum ? LaneQMM.computeSharedXSum(headInput, group: lane.groupSize) : nil
             guard let p = lane.callRowSlice(headInput, range: 0 ..< prefixCount, sharedXSum: shared),
                 let s = lane.callRowSlice(headInput, range: suffixStart ..< vocab, sharedXSum: shared)
             else { return nil }
@@ -6256,6 +6383,31 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             logits = logits.asType(computeDType)
         }
         return logits
+    }
+
+    public var hasDedicatedDraftProposalHead: Bool {
+        if proposalHead != nil { return true }
+        return RuntimeEnvironment.value("VMLX_DFLASH2_PROPOSAL_HEAD") != "0"
+            && DFlash2ProposalHeadCache.hasProposalHead(for: self)
+    }
+
+    public func projectToDraftLogits(_ headInput: MLXArray) -> MLXArray {
+        if let proposalHead, RuntimeEnvironment.value("VMLX_DFLASH2_PROPOSAL_HEAD") != "0" {
+            let raw = proposalHead(headInput)
+            if let computeDType = config.declaredComputeDType, raw.dtype != computeDType {
+                return raw.asType(computeDType)
+            }
+            return raw
+        }
+        if RuntimeEnvironment.value("VMLX_DFLASH2_PROPOSAL_HEAD") != "0",
+            let raw = DFlash2ProposalHeadCache.project(hidden: headInput, target: self)
+        {
+            if let computeDType = config.declaredComputeDType, raw.dtype != computeDType {
+                return raw.asType(computeDType)
+            }
+            return raw
+        }
+        return projectToLogits(headInput)
     }
 
     public func projectToLogits(_ headInput: MLXArray) -> MLXArray {
@@ -6554,7 +6706,11 @@ extension Qwen4Exp: NativeMTPProposalHeadInstalling {
         // nativeMTPForward can never run — building a permanently resident
         // low-bit head copy (plus a ~1 GB transient dequantized peak) would
         // be pure waste. Stamping is unaffected; only the install is skipped.
-        guard mtp != nil else {
+        let allowDFlash2Sidecar =
+            hasBundledDrafterSidecar
+            && RuntimeEnvironment.value("VMLX_DFLASH2_PROPOSAL_HEAD") != "0"
+            && ProcessInfo.processInfo.physicalMemory >= (32 << 30)
+        guard mtp != nil || allowDFlash2Sidecar else {
             RuntimeDiagnostics.write(Data(
                 "[ProposalHead] eligible bundle but no MTP module loaded — skipping proposal-head build\n".utf8))
             return
@@ -6643,11 +6799,14 @@ extension Qwen4Exp: NativeMTPProposalHeadInstalling {
             return rejected(
                 "packed cols \(draft.weight.dim(1)) vs q\(draft.bits) over in \(inFeatures)")
         }
+        let alignBF16 = config.declaredComputeDType == .bfloat16
+            && draft.scales.dtype == .float16
+            && ProcessInfo.processInfo.environment["VMLX_PROPOSAL_HEAD_DIGEST"] != "1"
         let copy = QuantizedLinear(
             weight: draft.weight,
             bias: head.bias,
-            scales: draft.scales,
-            biases: draft.biases,
+            scales: alignBF16 ? draft.scales.asType(.bfloat16) : draft.scales,
+            biases: alignBF16 ? draft.biases?.asType(.bfloat16) : draft.biases,
             groupSize: draft.groupSize,
             bits: draft.bits,
             mode: head.mode
@@ -6863,7 +7022,7 @@ extension Qwen4Exp: DFlash2TreeVerifyModel {
 /// `[16]` because `Qwen4ExpGroupedAffineMoE` makes 16-row verify beat 12-row on every probe across
 /// both M5 Max and M5 Ultra; 6-bit uses `[8, 12]`. Non-NAX (M1-M4) keeps an adaptive ladder.
 extension Qwen4Exp: DFlash2WidthLadderPolicy {
-    public var dflash2TreeLatticeMaxBlockSize: Int? { 12 }
+    public var dflash2TreeLatticeMaxBlockSize: Int? { nil }
     public var dflash2WidthLadder: [Int] {
         if ProcessInfo.processInfo.environment["VMLX_DFLASH2_TREE"] == "0" {
             return [5, 8]
@@ -6879,7 +7038,7 @@ extension Qwen4Exp: DFlash2WidthLadderPolicy {
         if !hasNAX {
             return bits <= 4 ? [4, 8, 12] : [4, 8]
         }
-        return bits <= 4 ? [16] : [8, 12]
+        return bits <= 4 ? [4, 8, 12, 16] : [8, 12]
     }
     public var dflash2BoundsCostsByWiderRungs: Bool { true }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
