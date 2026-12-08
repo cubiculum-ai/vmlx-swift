@@ -66,6 +66,7 @@ private let _vlmCompiledSwiGLU: @Sendable (MLXArray, MLXArray) -> MLXArray = {
         (gate: MLXArray, x: MLXArray) -> MLXArray in
         silu(gate) * x
     }
+    guard HardwareInfo.isCompiledDecodeSupported else { return body }
     let compiled = compile(shapeless: true, body)
     // Plain body inside the outer compiled-decode trace — nested compile is illegal.
     return { g, x in CompiledDecodeTrace.isActive ? body(g, x) : compiled(g, x) }
@@ -81,6 +82,7 @@ private let _vlmCompiledPreciseSwiGLU: @Sendable (MLXArray, MLXArray, MLXArray) 
         let xF32 = x.asType(.float32)
         return (gateF32 * xF32).asType(h.dtype)
     }
+    guard HardwareInfo.isCompiledDecodeSupported else { return body }
     let compiled = compile(shapeless: true, body)
     // Plain body inside the outer compiled-decode trace — nested compile is illegal.
     return { h, g, x in CompiledDecodeTrace.isActive ? body(h, g, x) : compiled(h, g, x) }
@@ -4706,7 +4708,7 @@ enum Qwen35Language {
                 gates = MLX.concatenated(
                     MLX.split(x, parts: x.dim(1), axis: 1).map { gate($0) }, axis: 1)
             } else {
-                gates = gate(x)
+                gates = PrefillQMMNAX.narrowLinear(gate, x)
             }
             if let fused = Qwen35RouterTail.call(gates, topK: topK, normalize: normTopkProb) {
                 return fused
@@ -4722,6 +4724,7 @@ enum Qwen35Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
+            guard x.isValid, x.ndim > 0, x.dim(-1) > 0, x.size > 0 else { return x }
             if requiresDecodeEquivalentRows(x),
                 let weighted = switchMLP as? any WeightedRoutedExpertLayer, !(switchMLP is SwitchGLU)
             {
@@ -6162,7 +6165,9 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
     /// 2048 keeps most of the speed for a quarter of 4096's extra memory.
     /// Dense backbones keep the library default.
     public var recommendedPrefillStepSize: Int? {
-        config.textConfiguration.numExperts > 0 ? 2048 : nil
+        config.textConfiguration.numExperts > 0
+            ? HardwareInfo.hardwareBoundedPrefillStepSize(idealMax: 2048)
+            : nil
     }
 
     /// What this instance actually carries. Same contract as the other converted families.
