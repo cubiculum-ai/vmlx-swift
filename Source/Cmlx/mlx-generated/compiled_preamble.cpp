@@ -407,11 +407,7 @@ Simd<T, 1> floor_divide(Simd<T, 1> a_, Simd<T, 1> b_) {
   T b = b_.value;
   if constexpr (std::is_integral_v<T>) {
     if (b == 0) {
-      if constexpr (is_signed_v<T>) {
-        return a < 0 ? T(-1) : T(0);
-      } else {
-        return T(0);
-      }
+      return T(0);
     }
     if constexpr (is_signed_v<T>) {
       if (a == std::numeric_limits<T>::min() && b == -1) {
