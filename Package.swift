@@ -945,6 +945,7 @@ let package = Package(
                 "LaneQMMGroup128Tests.swift",
                 "LaneQMMTargetClassificationTests.swift",
                 "DFlash2WidthChooserTests.swift",
+                "Wave16RampupAndPrefixCacheTests.swift",
                 "DFlash2PrefixContextTests.swift",
                 "BatchWarmMediaBoundaryTests.swift",
                 "DSparkDrafterTests.swift",
