@@ -3333,7 +3333,8 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// - With a captured strip boundary `strip`: the store seeds of the stable boundaries
     ///   inside the head (`boundary - 1` when `seedsOneShort`, as
     ///   `prepareStableBoundarySegments(captureStoreSeedsOnly:)` keeps them, minus those
-    ///   `isDurable` reports, and none when the head runs its own canonical schedule), then
+    ///   `isDurable` reports, and none when the head runs its own canonical schedule), and under
+    ///   the same conditions the start of the last user message (`preFinalUser`), then
     ///   `strip`, then each later stable boundary and the token before it.
     /// - Without one: each stable boundary after `restored` and the token before it (the
     ///   final-suffix partition).
@@ -3341,6 +3342,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         promptTokenCount: Int,
         restored: Int,
         stablePrefixTokenCounts: [Int],
+        preFinalUser: Int? = nil,
         strip: Int?,
         seedsOneShort: Bool,
         headSeeds: Bool = true,
@@ -3359,6 +3361,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             ? Set(stablePrefixTokenCounts
                 .filter { $0 > 0 && $0 <= strip && $0 < promptTokenCount }
                 .map { seedsOneShort && $0 > 1 ? $0 - 1 : $0 })
+                .union([preFinalUser].compactMap { $0 })
                 .filter { $0 > restored && $0 < strip && !isDurable($0) }
             : []
         return seeds.union([strip]).union(finalSuffixPartition(after: strip)).sorted()
