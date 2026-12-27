@@ -2042,6 +2042,12 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// standalone rotating/sliding-window cache).
     var hybridStripBoundary: Int?
 
+    /// Number of prompt prefix tokens restored from cache before prefill ran.
+    /// Warm turns that already restored at or past a stable boundary skip
+    /// post-decode full-prefix re-derive so tight SSD quotas never thrash-replay
+    /// an evicted root after every turn's answer.
+    private var restoredPrefixTokenCount: Int = 0
+
     /// Cache state at ``hybridStripBoundary``, captured *during* prefill.
     ///
     /// Hybrid caches are path-dependent, so this boundary cannot be produced
@@ -2719,6 +2725,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         // Prefill: either full input (cache miss) or remaining tokens (cache hit).
         let remainingPromptUnits = Swift.max(0, inputForPrepare.text.tokens.size)
         let completedBeforePrefill = Swift.max(0, promptTokenCount - remainingPromptUnits)
+        self.restoredPrefixTokenCount = completedBeforePrefill
         if RuntimeReceipts.isEnabled {
             let rid = RuntimeReceipts.currentRequestID ?? 0
             self.receiptRequestID = rid
@@ -3326,7 +3333,8 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// - With a captured strip boundary `strip`: the store seeds of the stable boundaries
     ///   inside the head (`boundary - 1` when `seedsOneShort`, as
     ///   `prepareStableBoundarySegments(captureStoreSeedsOnly:)` keeps them, minus those
-    ///   `isDurable` reports, and none when the head runs its own canonical schedule), then
+    ///   `isDurable` reports, and none when the head runs its own canonical schedule), and under
+    ///   the same conditions the start of the last user message (`preFinalUser`), then
     ///   `strip`, then each later stable boundary and the token before it.
     /// - Without one: each stable boundary after `restored` and the token before it (the
     ///   final-suffix partition).
@@ -3334,6 +3342,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         promptTokenCount: Int,
         restored: Int,
         stablePrefixTokenCounts: [Int],
+        preFinalUser: Int? = nil,
         strip: Int?,
         seedsOneShort: Bool,
         headSeeds: Bool = true,
@@ -3352,6 +3361,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             ? Set(stablePrefixTokenCounts
                 .filter { $0 > 0 && $0 <= strip && $0 < promptTokenCount }
                 .map { seedsOneShort && $0 > 1 ? $0 - 1 : $0 })
+                .union([preFinalUser].compactMap { $0 })
                 .filter { $0 > restored && $0 < strip && !isDurable($0) }
             : []
         return seeds.union([strip]).union(finalSuffixPartition(after: strip)).sorted()
@@ -4807,6 +4817,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                         isReusablePrefixWarmup: isReusablePrefixWarmup,
                         requiresRecurrentSSMCompanion:
                             coordinator.requiresRecurrentSSMCompanion)
+                        && restoredPrefixTokenCount < storeBoundary
                     // Prefer a snapshot taken while prefill was passing through
                     // this boundary. `cacheSnapshotForBoundary` otherwise
                     // replays the prefix through the model for any topology it
