@@ -285,7 +285,14 @@ struct LogicalNot {
 struct Negative {
   template <typename T>
   T operator()(T x) thread {
-    return -x;
+    // -MIN overflows. Negate in the unsigned type, which wraps.
+    if constexpr (metal::is_same_v<T, int32_t>) {
+      return as_type<int32_t>(0u - as_type<uint32_t>(x));
+    } else if constexpr (metal::is_same_v<T, int64_t>) {
+      return as_type<int64_t>(0ul - as_type<uint64_t>(x));
+    } else {
+      return -x;
+    }
   };
 };
 
