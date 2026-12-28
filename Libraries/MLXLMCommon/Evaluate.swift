@@ -2221,7 +2221,8 @@ public struct TokenIterator: TokenIteratorProtocol {
             let resolvedPolicy = coordinator.config.resolveKVPolicy(
                 kvMode: parameters.kvMode,
                 maxKVSize: parameters.maxKVSize,
-                promptTokenCount: promptTokenCount)
+                promptTokenCount: promptTokenCount,
+                draftStrategy: parameters.draftStrategy)
             effectiveParameters.kvMode = resolvedPolicy.kvMode
             effectiveParameters.maxKVSize = resolvedPolicy.maxKVSize
         }
