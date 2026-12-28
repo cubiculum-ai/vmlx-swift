@@ -3039,8 +3039,7 @@ public actor BatchEngine {
         // runs solo. Offsets into `inputForPrepare`, computed up front so interleaved chunked
         // prefill never steps past a cut.
         let hybridStripBoundary: Int? = {
-            guard cacheCoordinator?.isHybrid == true,
-                cacheCoordinator?.canPersistBoundaries == true,
+            guard cacheCoordinator?.canPersistBoundaries == true,
                 slot.originalInput.cachePromptIntent != .auxiliary,
                 !slot.originalInput.requiresPostPrepareCacheKey,
                 slot.diskSeedSnapshot == nil
@@ -3051,6 +3050,18 @@ public actor BatchEngine {
                 input: slot.originalInput,
                 cache: slot.cache)
         }()
+        // Standalone sliding windows: keep a checkpoint at each cut, as the solo path keeps a snapshot. Without a strip
+        // boundary ahead, or with a cache or KV mode that has no such checkpoint, only the N-1 disk seed below is kept.
+        // A prefix warmup keeps that seed too: it is what the first message resumes from.
+        let capturesCutCheckpoints: Bool = {
+            guard let strip = hybridStripBoundary, cacheCoordinator?.isHybrid == false,
+                slot.originalInput.cachePromptIntent != .reusablePrefixWarmup,
+                cacheHasStandaloneRotatingWindowState(slot.cache),
+                canDeferAppendOnlyCheckpoint(slot), AppendOnlyPromptCheckpoint.canCapture(slot.cache)
+            else { return false }
+            return strip > slot.cachePromptTokenIds.count - inputForPrepare.text.tokens.size
+                || slot.prefillBoundaryCheckpoints[strip] != nil
+        }()
         let prefillCuts: [Int] = {
             let fullLen = slot.cachePromptTokenIds.count
             let processed = fullLen - inputForPrepare.text.tokens.size
@@ -3060,11 +3071,10 @@ public actor BatchEngine {
                 !slot.originalInput.requiresPostPrepareCacheKey,
                 slot.alignedPrefillPlan == nil, slot.diskSeedSnapshot == nil,
                 !slot.cache.contains(where: { $0 is HybridPoolCache }),
-                // A standalone rotating/SWA cache under a persisting coordinator keeps its own
-                // split (the disk seed below), which differs from the solo path's strip capture;
-                // these cuts would not match that either.
-                !(cacheCoordinator?.canPersistBoundaries == true
-                    && cacheHasStandaloneRotatingWindowState(slot.cache))
+                // A standalone rotating/SWA cache that keeps only the disk seed has its own split below.
+                capturesCutCheckpoints
+                    || !(cacheCoordinator?.canPersistBoundaries == true
+                        && cacheHasStandaloneRotatingWindowState(slot.cache))
             else { return [] }
             let storage = cacheCoordinator.flatMap {
                 $0.canPersistBoundaries && slot.originalInput.cachePromptIntent != .auxiliary
@@ -3091,17 +3101,21 @@ public actor BatchEngine {
                 }
             ).map { $0 - processed }
         }()
-        // Records the recurrent state at a cut (an offset into `inputForPrepare`) as prefill
-        // crosses it, so the store rebuilds that boundary from trimmed KV plus this state, without
-        // a post-answer replay.
+        // Records the recurrent state or the sliding windows at a cut (an offset into `inputForPrepare`)
+        // as prefill crosses it, so the store rebuilds that boundary from the full-attention KV plus this
+        // state, without a post-answer replay.
         let cutCaptureCoordinator = cacheCoordinator.flatMap {
             $0.isHybrid && $0.canPersistBoundaries
                 && slot.originalInput.cachePromptIntent != .auxiliary ? $0 : nil
         }
         let cutOrigin = slot.cachePromptTokenIds.count - inputForPrepare.text.tokens.size
         func captureState(atCut cut: Int) {
-            guard let coordinator = cutCaptureCoordinator else { return }
             let boundary = cutOrigin + cut
+            if capturesCutCheckpoints {
+                slot.prefillBoundaryCheckpoints[boundary] = AppendOnlyPromptCheckpoint.capture(
+                    cache: slot.cache, tokenCount: boundary)
+            }
+            guard let coordinator = cutCaptureCoordinator else { return }
             slot.prefillBoundaryStates[boundary] = captureCleanSSMStateInline(
                 coordinator: coordinator,
                 liveCache: slot.cache,
@@ -3230,6 +3244,7 @@ public actor BatchEngine {
                         slot.originalInput.cachePromptIntent != .auxiliary
                         && cacheCoordinator?.canPersistBoundaries == true
                         && slot.diskSeedSnapshot == nil
+                        && !capturesCutCheckpoints
                         && (cacheRequiresPrefillCapturedDiskSeed(slot.cache)
                             || cacheHasStandaloneRotatingWindowState(slot.cache))
                         && mediaCompatibleForDiskSeed
@@ -3296,7 +3311,7 @@ public actor BatchEngine {
                             MLX.eval(slot.cache)
                             try error.check()
                             captureState(atCut: cut)
-                            progressAccumulator.report(completedInPrepare: cut)
+                            PrefillProgressReporter.finishPiece(units: cut - consumed)
                             remaining = split.tail
                             consumed = cut
                         }
@@ -3336,6 +3351,7 @@ public actor BatchEngine {
                 let seedBoundary = max(0, slot.cachePromptTokenIds.count - 1)
                 let expectedChunk = max(0, (seedBoundary - 1) / chunkSize) * chunkSize
                 if !slot.prefillStoredDiskSeed, slot.appendOnlyDiskSeed == nil,
+                    slot.prefillBoundaryCheckpoints.isEmpty,
                     slot.originalInput.cachePromptIntent != .auxiliary,
                     slot.originalInput.cachePromptIntent != .reusablePrefixWarmup,
                     cacheCoordinator?.canPersistBoundaries == true,
@@ -4285,6 +4301,7 @@ public actor BatchEngine {
             liveSlot.appendOnlyDiskSeed = nil
             liveSlot.diskSeedSnapshot = nil
             liveSlot.prefillBoundaryStates = [:]
+            liveSlot.prefillBoundaryCheckpoints = [:]
             liveSlot.prefillReplaySeed?.discard()
             liveSlot.prefillReplaySeed = nil
         }
@@ -4502,6 +4519,9 @@ public actor BatchEngine {
                 if tokens.count == storageSnapshotTokenCount {
                     return storageTopologySnapshot
                 }
+                if let captured = slot.prefillBoundaryCheckpoints[tokens.count]?.materialize(from: slot.cache) {
+                    return captured
+                }
                 if canReuseBoundaryReplay, let seed = boundaryReplaySeed,
                    seed.tokens == tokens, CacheStoreBudget.canStore(seed.cache)
                 {
@@ -4711,8 +4731,13 @@ public actor BatchEngine {
             if !slot.cachePromptUsesPostPrepareKey {
                 let requiresDiskBackedRestore =
                     cacheRequiresDiskBackedCoordinatorRestore(storageTopologySnapshot)
+                // With the strip boundary captured, the N-1 seed is redundant, as on the solo path: the same prompt
+                // resumes at the strip boundary and re-feeds only the reply marker.
+                let capturedStripBoundary =
+                    sharedPromptStripBoundary.map { slot.prefillBoundaryCheckpoints[$0] != nil } ?? false
                 if !usesCanonicalHybridBoundary,
                    !slot.prefillStoredDiskSeed,
+                   !capturedStripBoundary,
                    !isReusablePrefixWarmup,
                    requiresDiskBackedRestore,
                    !shouldSkipDiskBackedToolPromptSeedBoundary(for: slot),
@@ -4747,7 +4772,7 @@ public actor BatchEngine {
                         mediaSalt: slot.cacheSalt(forBoundary: promptTokens.count - 1))
             if let promptCacheSnapshot {
                 if !usesCanonicalHybridBoundary, shouldPersistExactWarmupPrompt,
-                   !hasReusableNativeSWAPromptSeed {
+                   !hasReusableNativeSWAPromptSeed, !capturedStripBoundary {
                     storeCacheEntry(
                         tokens: promptTokens,
                         snapshot: promptCacheSnapshot,
