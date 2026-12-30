@@ -505,3 +505,9 @@ struct Apertus1p5MessageGenerator: MessageGenerator {
     }
 }
 #endif
+
+extension Apertus1p5: PrefixCacheInvariantModel {
+    /// A picture or a recording is a run of ordinary tokens at its placeholders, read by a causal text model.
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
+    public var exactPrefixRestoreIsSuffixIndependent: Bool { false }
+}
