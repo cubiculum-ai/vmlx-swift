@@ -353,9 +353,9 @@ public enum VLMProcessorTypeRegistry {
         "Apertus1p5Processor": create(
             Apertus1p5ProcessorConfiguration.self, Apertus1p5Processor.init),
         "Glm46VProcessor": create(
-            GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
+            GlmOcrProcessorConfiguration.self, { GlmOcrProcessor($0, tokenizer: $1, decimalSeconds: true) }),
         "Glm4vProcessor": create(   // GLM-4.5V (glm4v_moe) — same QwenVL-style preprocessing as glm_ocr
-            GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
+            GlmOcrProcessorConfiguration.self, { GlmOcrProcessor($0, tokenizer: $1) }),
         // DeepSeek-OCR ships `processor_class: "DeepseekVLV2Processor"`. The
         // processor reads only `imageTokenIndex` from the model config, and
         // every DeepseekOCRConfiguration field is decodeIfPresent-defaulted, so
@@ -1220,6 +1220,17 @@ func loadProcessorConfig(from modelDirectory: URL) async throws -> (
                     filename: videoPreprocessorConfigURL.lastPathComponent,
                     underlying: error)
             }
+        }
+        // Idefics3 and SmolVLM bundles keep the length of a picture in processor_config.json only.
+        if url == preprocessorConfigURL,
+            let processorData = try? Data(contentsOf: processorConfigURL),
+            let processor = try? JSONSerialization.jsonObject(with: processorData) as? [String: Any],
+            let length = processor["image_seq_len"] as? Int,
+            var processorObject = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            processorObject["image_seq_len"] == nil
+        {
+            processorObject["image_seq_len"] = length
+            data = try JSONSerialization.data(withJSONObject: processorObject)
         }
         // Image-only Nemotron Omni bundles (3.5 Bolt / Super-VL: no sound
         // tower) expand the chat template's own `<image>` markers.

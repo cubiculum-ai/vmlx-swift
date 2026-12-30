@@ -7323,8 +7323,6 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
 
     public var supportsCapturingPrefixCommitRecording: Bool { true }
 
-    public var dflash2PrefillSeparatesFinalToken: Bool { false }
-
     public func embed(_ tokenIds: MLXArray) -> MLXArray {
         let raw = textModel.embedding(tokenIds)
         if let computeDType = config.declaredComputeDType, raw.dtype != computeDType {
@@ -7343,7 +7341,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
 
     public func dflash2MediaPrefill(
         _ input: LMInput, cache: [KVCache], captureLayerIDs: Set<Int>, stepSize: Int,
-        restoredPrefix: Int, boundary: Int?, onBoundary: () -> Void,
+        restoredPrefix: Int, cuts: [Int], onCut: (Int) -> Void,
         onChunk: ([Int: MLXArray]) -> Void
     ) throws -> MLXArray {
         let inputIds = input.text.tokens
@@ -7412,8 +7410,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                 let chunkStart = CFAbsoluteTimeGetCurrent()
                 let step = chunker.nextChunkSize(
                     pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
-                var end = Swift.min(total, offset + step)
-                if let boundary, offset < boundary, end > boundary { end = boundary }
+                let end = dflash2ChunkEnd(from: offset, step: step, total: total, cuts: cuts)
                 let forward = textModel.forward(
                     inputIds[0..., offset ..< end],
                     embeddings: embeddings[0..., offset ..< end, 0...],
@@ -7421,10 +7418,14 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                     positionIds: positions[0..., 0..., offset ..< end],
                     captureLayerIDs: captureLayerIDs)
                 onChunk(forward.capturedHiddenStates)
-                if end == boundary {
+                if cuts.contains(end) {
                     MLX.eval(cache)
                     try error.check()
-                    onBoundary()
+                    // `delta` counts every image of the prompt. A request that restores the state kept here may share
+                    // only the media before it, and continues from the offset in this cache.
+                    setRopeDelta(positions[0..., 0..., ..<end].max().item(Int.self) + 1 - end, for: cache)
+                    onCut(end)
+                    setRopeDelta(delta, for: cache)
                 }
                 if end == total {
                     lastLogits = projectToLogits(forward.mixed[0..., (end - offset - 1)..., 0...])

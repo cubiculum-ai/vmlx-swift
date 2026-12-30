@@ -608,32 +608,6 @@ public struct LFM3VLProcessor: UserInputProcessor {
     /// 46x80 grid (920 tokens) where the reference builds 44x80 (880).
     private static func pyRound(_ x: Double) -> Int { Int(x.rounded(.toNearestOrEven)) }
 
-    /// The reference image `smart_resize`, exactly: no minimum edge (a tiny image is scaled up
-    /// by the `min_pixels` branch), and the `max_pixels` branch never goes below one block.
-    static func imageTargetSize(
-        height: Int, width: Int, factor: Int, minPixels: Int, maxPixels: Int
-    ) throws -> (Int, Int) {
-        guard height > 0, width > 0,
-            Double(max(height, width)) / Double(min(height, width)) <= 200
-        else {
-            throw VLMError.imageProcessingFailure(
-                "LFM3-VL image aspect ratio must be at most 200: \(width) x \(height)")
-        }
-        let (h, w, f) = (Double(height), Double(width), Double(factor))
-        var hBar = pyRound(h / f) * factor
-        var wBar = pyRound(w / f) * factor
-        if hBar * wBar > maxPixels {
-            let beta = (h * w / Double(maxPixels)).squareRoot()
-            hBar = max(factor, Int((h / beta / f).rounded(.down)) * factor)
-            wBar = max(factor, Int((w / beta / f).rounded(.down)) * factor)
-        } else if hBar * wBar < minPixels {
-            let beta = (Double(minPixels) / (h * w)).squareRoot()
-            hBar = Int((h * beta / f).rounded(.up)) * factor
-            wBar = Int((w * beta / f).rounded(.up)) * factor
-        }
-        return (hBar, wBar)
-    }
-
     /// The reference `Lfm3VlVideoProcessor` sizing: a short edge below one block is scaled up
     /// first, the frame count is rounded to the temporal patch, and the pixel budget scales by
     /// the true frame count.
@@ -671,7 +645,7 @@ public struct LFM3VLProcessor: UserInputProcessor {
     func patches(for image: CIImage, processing: UserInput.Processing?) throws -> (MLXArray, THW) {
         let source = MediaProcessing.apply(image, processing: processing)
         let (extentH, extentW) = try QwenVL.intExtent(source.extent.size)
-        let (resizedH, resizedW) = try Self.imageTargetSize(
+        let (resizedH, resizedW) = try QwenVL.targetSize(
             height: extentH, width: extentW, factor: factor,
             minPixels: config.size.minPixels, maxPixels: config.size.maxPixels)
         let size = CGSize(width: resizedW, height: resizedH)
@@ -694,8 +668,9 @@ public struct LFM3VLProcessor: UserInputProcessor {
     /// Replaces each occurrence of `placeholder`, in order, with the next replacement, and
     /// carries prefix boundaries (token counts) across the length change.
     static func expand(
-        _ tokens: [Int], placeholder: Int, replacements: [[Int]], boundaries: [Int] = []
-    ) throws -> (tokens: [Int], boundaries: [Int]) {
+        _ tokens: [Int], placeholder: Int, replacements: [[Int]],
+        boundaries: CanonicalChatCacheBoundaries = .init(all: [], stable: [])
+    ) throws -> (tokens: [Int], boundaries: CanonicalChatCacheBoundaries) {
         var result: [Int] = []
         result.reserveCapacity(tokens.count + replacements.reduce(0) { $0 + $1.count })
         var shiftAt: [(position: Int, delta: Int)] = []
@@ -717,7 +692,7 @@ public struct LFM3VLProcessor: UserInputProcessor {
                 "LFM3-VL: \(replacements.count) media items but \(next) placeholders")
         }
         // A boundary b counts tokens [0, b); every placeholder before it grew by `delta`.
-        let mapped = boundaries.map { b in
+        let mapped = boundaries.mapped { b in
             b + shiftAt.filter { $0.position < b }.reduce(0) { $0 + $1.delta }
         }
         return (result, mapped)
@@ -753,13 +728,8 @@ public struct LFM3VLProcessor: UserInputProcessor {
                 pixels: concatenated(items.map(\.0)), frames: items.map(\.1))
             let id = try tokenId(Self.imageToken)
             let replacements = items.map { Array(repeating: id, count: $0.1.product / mergeArea) }
-            let all = try Self.expand(
-                tokens, placeholder: id, replacements: replacements, boundaries: boundaries.all)
-            let stable = try Self.expand(
-                tokens, placeholder: id, replacements: replacements, boundaries: boundaries.stable)
-            tokens = all.tokens
-            boundaries = CanonicalChatCacheBoundaries(
-                all: all.boundaries, stable: stable.boundaries)
+            (tokens, boundaries) = try Self.expand(
+                tokens, placeholder: id, replacements: replacements, boundaries: boundaries)
         }
 
         var processedVideo: LMInput.ProcessedVideo?
@@ -826,13 +796,8 @@ public struct LFM3VLProcessor: UserInputProcessor {
                 replacements.append(replacement)
             }
             processedVideo = .init(pixels: concatenated(pixelParts), frames: grids)
-            let all = try Self.expand(
-                tokens, placeholder: id, replacements: replacements, boundaries: boundaries.all)
-            let stable = try Self.expand(
-                tokens, placeholder: id, replacements: replacements, boundaries: boundaries.stable)
-            tokens = all.tokens
-            boundaries = CanonicalChatCacheBoundaries(
-                all: all.boundaries, stable: stable.boundaries)
+            (tokens, boundaries) = try Self.expand(
+                tokens, placeholder: id, replacements: replacements, boundaries: boundaries)
         }
 
         return VisualMedia(
@@ -864,6 +829,7 @@ public struct LFM3VLProcessor: UserInputProcessor {
             cacheScopeSalt: cacheScopeSalt(from: input.additionalContext),
             cachePrefixTokenCounts: boundaries.all,
             cacheStablePrefixTokenCounts: boundaries.stable,
+            cachePreFinalUserBoundary: boundaries.preFinalUserBoundary,
             toolSchemas: input.tools)
     }
 }

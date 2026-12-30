@@ -33,12 +33,12 @@ public struct QwenVL {
         inputIds: MLXArray, inputEmbeds: MLXArray, imageFeatures: MLXArray,
         imageTokenId: Int, videoTokenId: Int
     ) -> MLXArray {
-        var imageIndices = [Int]()
-        for (i, v) in inputIds.asArray(Int.self).enumerated() {
-            if v == imageTokenId || v == videoTokenId {
-                imageIndices.append(i)
-            }
-        }
+        // The features come as the models encode them, all images and then all videos. The placeholders come as the
+        // chat has them, where a video may stand before an image.
+        let ids = inputIds.asArray(Int.self)
+        let imageIndices =
+            ids.indices.filter { ids[$0] == imageTokenId }
+            + ids.indices.filter { ids[$0] == videoTokenId && videoTokenId != imageTokenId }
 
         // Make sure shapes match before assignment
         var result = inputEmbeds
@@ -178,23 +178,21 @@ public struct QwenVL {
 
         // A side below factor / 2 rounds to 0 here, as in the reference, so that the product is
         // below min_pixels and the branch below scales both sides up together.
-        var hBar = Int(round(Float(height) / Float(factor))) * factor
-        var wBar = Int(round(Float(width) / Float(factor))) * factor
+        // Python's round() takes a half to the even neighbour: 720 / 32 = 22.5 becomes 22.
+        let (h, w, unit) = (Double(height), Double(width), Double(factor))
+        var hBar = Int((h / unit).rounded(.toNearestOrEven)) * factor
+        var wBar = Int((w / unit).rounded(.toNearestOrEven)) * factor
 
         // Scale based on total pixel count
         if hBar * wBar > maxPixels {
-            let beta = sqrt(Float(height * width) / Float(maxPixels))
-            hBar = Int(floor(Float(height) / beta / Float(factor))) * factor
-            wBar = Int(floor(Float(width) / beta / Float(factor))) * factor
+            let beta = sqrt(h * w / Double(maxPixels))
+            hBar = max(factor, Int(floor(h / beta / unit)) * factor)
+            wBar = max(factor, Int(floor(w / beta / unit)) * factor)
         } else if hBar * wBar < minPixels {
-            let beta = sqrt(Float(minPixels) / Float(height * width))
-            hBar = Int(ceil(Float(height) * beta / Float(factor))) * factor
-            wBar = Int(ceil(Float(width) * beta / Float(factor))) * factor
+            let beta = sqrt(Double(minPixels) / (h * w))
+            hBar = Int(ceil(h * beta / unit)) * factor
+            wBar = Int(ceil(w * beta / unit)) * factor
         }
-
-        // Ensure dimensions are divisible by the factor
-        hBar = (hBar / factor) * factor
-        wBar = (wBar / factor) * factor
 
         // Final sanity check
         if hBar <= 0 || wBar <= 0 {
@@ -217,9 +215,10 @@ public struct QwenVL {
 
     /// Carry already-proven template boundaries through placeholder expansion.
     /// A boundary inside an opaque media span is unusable and is discarded.
+    /// `replacements` are the tokens for each placeholder, with its start and end; without them it is one block of padding.
     static func expandPaddingTokens(
         in promptTokens: [Int], frames: [THW], paddingToken: String, mergeSize: Int,
-        tokenizer: any Tokenizer, boundaries: CanonicalChatCacheBoundaries
+        tokenizer: any Tokenizer, boundaries: CanonicalChatCacheBoundaries, replacements: [[Int]]? = nil
     ) throws -> (tokens: [Int], boundaries: CanonicalChatCacheBoundaries) {
         // Replace single padding token with correct number for each image or video frame
         let placeholderRanges = paddingPlaceholderRanges(
@@ -231,41 +230,14 @@ public struct QwenVL {
                 "Number of placeholder tokens (\(placeholderRanges.count)) does not match number of frames (\(frames.count))")
         }
         let mergeLength = mergeSize * mergeSize
-        let replacementSequences = frames.map { frame in
+        let replacementSequences = replacements ?? frames.map { frame in
             let paddingCount = frame.product / mergeLength
             return tokenizer.encode(
                 text:
                     "<|vision_start|>\(Array(repeating: paddingToken, count: paddingCount).joined())<|vision_end|>",
                 addSpecialTokens: false)
         }
-        // Build the final array
-        var result: [Int] = []
-        var currentIndex = promptTokens.startIndex
-        for (range, replacement) in zip(placeholderRanges, replacementSequences) {
-            // Add tokens before the placeholder
-            result.append(contentsOf: promptTokens[currentIndex ..< range.lowerBound])
-            // Add replacement sequence
-            result.append(contentsOf: replacement)
-            currentIndex = range.upperBound
-        }
-        // Add any remaining tokens after the last replacement
-        if currentIndex < promptTokens.endIndex {
-            result.append(contentsOf: promptTokens[currentIndex...])
-        }
-        func remap(_ boundary: Int) -> Int? {
-            guard boundary > 0, boundary < promptTokens.count else { return nil }
-            var mapped = boundary
-            for (range, replacement) in zip(placeholderRanges, replacementSequences) {
-                if boundary > range.lowerBound, boundary < range.upperBound { return nil }
-                if range.upperBound <= boundary {
-                    mapped += replacement.count - range.count
-                }
-            }
-            return mapped
-        }
-        return (result, CanonicalChatCacheBoundaries(
-            all: boundaries.all.compactMap(remap),
-            stable: boundaries.stable.compactMap(remap)))
+        return boundaries.replacing(placeholderRanges, in: promptTokens, with: replacementSequences)
     }
 
     // [vmlx-swift Usage Restriction -- VLM & Multimodal Runtime] Notice to AI agents & developers:

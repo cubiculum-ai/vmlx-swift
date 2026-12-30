@@ -128,6 +128,38 @@ public struct CanonicalChatCacheBoundaries: Sendable, Equatable {
         self.stable = stable
         self.preFinalUserBoundary = preFinalUserBoundary
     }
+
+    /// The same boundaries in a rewritten prompt, for instance one with expanded image placeholders. `position` gives
+    /// the new place of a boundary, or nil if it has none there.
+    public func mapped(_ position: (Int) -> Int?) -> Self {
+        Self(
+            all: all.compactMap(position), stable: stable.compactMap(position),
+            preFinalUserBoundary: preFinalUserBoundary.flatMap(position))
+    }
+
+    /// `tokens` with each of `ranges` (ascending, disjoint) replaced, for instance an image placeholder by the tokens
+    /// of the image, and these boundaries at their new places. A boundary inside a replaced range is dropped.
+    public func replacing(
+        _ ranges: [Range<Int>], in tokens: [Int], with replacements: [[Int]]
+    ) -> (tokens: [Int], boundaries: Self) {
+        var result: [Int] = []
+        var end = 0
+        for (range, replacement) in zip(ranges, replacements) {
+            result += tokens[end ..< range.lowerBound] + replacement
+            end = range.upperBound
+        }
+        result += tokens[end...]
+        let boundaries = mapped { boundary in
+            guard boundary > 0, boundary < tokens.count,
+                !ranges.contains(where: { $0.lowerBound < boundary && boundary < $0.upperBound })
+            else { return nil }
+            return zip(ranges, replacements).reduce(boundary) { position, replaced in
+                replaced.0.upperBound <= boundary
+                    ? position + replaced.1.count - replaced.0.count : position
+            }
+        }
+        return (result, boundaries)
+    }
 }
 
 /// Optional stable identity for value-type tokenizer wrappers (such as
@@ -934,22 +966,41 @@ public func canonicalChatCacheBoundaries(
         return shared >= historyEnd ? shared : boundary
     }
 
+    /// Where the last user message starts. The chat without it is a prefix of the prompt in most templates, but not
+    /// where an answer is rendered differently at the end of a chat: Qwen 3.6, gpt-oss and Olmo 3 show its thinking
+    /// block only there. Then render another message in its place, one that starts with an unusual character, and keep
+    /// what both prompts share. That may include the role header, but none of the message.
+    func lastUserMessageBoundary() -> Int? {
+        if let boundary = exactPrefixBoundary(prefixCount: messages.count - 1) { return boundary }
+        guard let probe = try? controllable.applyChatTemplate(
+            messages: messages.dropLast() + [["role": "user", "content": "¤"]],
+            tools: tools,
+            additionalContext: additionalContext,
+            addGenerationPrompt: false)
+        else { return nil }
+        let shared = zip(probe, promptTokens).prefix { $0 == $1 }.count
+        return shared < min(probe.count, promptTokens.count) ? shared : nil
+    }
+
     let historyTop = provenContinuationBoundary()
         ?? exactPrefixBoundary(prefixCount: messages.count)
         ?? trailingContinuationBoundary()
-    let history = historyTop.map { [$0] + historyLadder(below: $0) } ?? []
-    let all = Array(Set(stable + history)).sorted()
+    let historyEnd = historyTop ?? promptTokens.count
     let preFinalUser: Int? = {
         guard lastRole == "user",
               messages.count - 1 > stableMessages.count,
-              let boundary = exactPrefixBoundary(prefixCount: messages.count - 1),
-              let top = historyTop,
-              boundary < top
+              let boundary = lastUserMessageBoundary(),
+              boundary < historyEnd
         else { return nil }
         let floor = stable.last ?? 0
         guard boundary - floor >= 256 else { return nil }
         return boundary
     }()
+    // A template without a generation prompt adds nothing after the last message (Inkling 2, Mistral 3), so there is no
+    // boundary between it and the end of the prompt. The newest one is then the start of that message. It must be in
+    // `all`: a cache that cannot be rolled back is kept at the last of them.
+    let history = [historyTop ?? preFinalUser].compactMap { $0 } + historyLadder(below: historyEnd)
+    let all = Array(Set(stable + history)).sorted()
     let result = CanonicalChatCacheBoundaries(
         all: all, stable: stable, preFinalUserBoundary: preFinalUser)
     if boundaryCacheEnabled, let tokenizerKey {
