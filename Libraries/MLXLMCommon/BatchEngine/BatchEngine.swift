@@ -4626,6 +4626,7 @@ public actor BatchEngine {
                     if let trimmed = compactPromptPrefix(
                         storageTopologySnapshot, count: tokens.count, owned: !canZeroCopy)
                     {
+                        slot.cacheSaltPlan?.setMediaPositionOffset(of: trimmed, cutAt: tokens.count)
                         return trimmed
                     }
                 }
@@ -4663,6 +4664,7 @@ public actor BatchEngine {
                             }
                         }
                         if trimmedAll {
+                            slot.cacheSaltPlan?.setMediaPositionOffset(of: rebuilt, cutAt: tokens.count)
                             restoreSSMStates(
                                 states, into: rebuilt, boundary: tokens.count)
                             MLX.eval(rebuilt)
