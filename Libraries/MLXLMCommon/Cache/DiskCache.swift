@@ -512,8 +512,11 @@ public final class DiskCache: @unchecked Sendable {
     /// Number of successful cache hits.
     public private(set) var hits: Int = 0
 
-    /// Number of cache misses.
+    /// Number of cache misses. A lookup of ``CacheCoordinator`` that tries several stored lengths is one miss at most.
     public private(set) var misses: Int = 0
+
+    /// Stored lengths that such a lookup tried without finding a payload it could load (#389). Not in the statistics.
+    private(set) var probeMisses = 0
 
     /// Number of store operations initiated.
     public private(set) var stores: Int = 0
@@ -2605,7 +2608,7 @@ public final class DiskCache: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else {
             validatedFiles.removeValue(forKey: hash)
             _dropResidentLocked(hash)
-            if countMiss { misses += 1 }
+            if countMiss { misses += 1 } else { probeMisses += 1 }
             // A row that outlives its payload keeps counting toward the quota
             // and keeps being offered as a candidate boundary. Most misses
             // have no row at all; look first (a read never waits on another
@@ -2658,7 +2661,7 @@ public final class DiskCache: @unchecked Sendable {
         if db != nil, _entryMetadataLocked(hash: hash) == nil {
             validatedFiles.removeValue(forKey: hash)
             _dropResidentLocked(hash)
-            if countMiss { misses += 1 }
+            if countMiss { misses += 1 } else { probeMisses += 1 }
             if RuntimeEnvironment.value("VMLX_CACHE_FETCH_TRACE") == "1" {
                 RuntimeDiagnostics.write(Data(
                     ("[vmlx][cache/disk-fetch] noRow count=\(tokens.count) "
@@ -2686,7 +2689,7 @@ public final class DiskCache: @unchecked Sendable {
             // Gone since `fileExists`: the next fetch settles the row.
             validatedFiles.removeValue(forKey: hash)
             _dropResidentLocked(hash)
-            if countMiss { misses += 1 }
+            if countMiss { misses += 1 } else { probeMisses += 1 }
             return nil
         }
 
@@ -2839,7 +2842,7 @@ public final class DiskCache: @unchecked Sendable {
                     hash: hash, url: url, tokenCount: tokens.count, reason: "\(error)",
                     countMiss: countMiss)
             }
-            if countMiss { misses += 1 }
+            if countMiss { misses += 1 } else { probeMisses += 1 }
             validatedFiles.removeValue(forKey: hash)
             _dropResidentLocked(hash)
             // A failed deserialize is almost always a corrupt safetensors
@@ -2912,7 +2915,7 @@ public final class DiskCache: @unchecked Sendable {
     private func _unreadablePayloadMissLocked(
         hash: String, url: URL, tokenCount: Int, reason: String, countMiss: Bool = true
     ) -> [String: MLXArray]? {
-        if countMiss { misses += 1 }
+        if countMiss { misses += 1 } else { probeMisses += 1 }
         unreadablePayloadFetches += 1
         validatedFiles.removeValue(forKey: hash)
         _dropResidentLocked(hash)
@@ -4632,6 +4635,7 @@ public final class DiskCache: @unchecked Sendable {
         // Reset stats
         hits = 0
         misses = 0
+        probeMisses = 0
         stores = 0
         storeSkips = 0
         failedIndexWrites = 0

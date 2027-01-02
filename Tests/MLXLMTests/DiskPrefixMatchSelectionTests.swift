@@ -50,6 +50,11 @@ struct DiskPrefixMatchSelectionTests {
         try #require(coordinator.snapshotStats().diskStats)
     }
 
+    /// The stored lengths tried without finding a payload so far. The statistics count a whole lookup as one miss at most.
+    private static func probeMisses(_ coordinator: CacheCoordinator) throws -> Int {
+        try #require(coordinator.diskCache).probeMisses
+    }
+
     /// The matched length of a disk hit; nil for a miss. A paged hit fails
     /// the test: every coordinator here has the paged tier off.
     private static func diskMatch(
@@ -207,9 +212,9 @@ struct DiskPrefixMatchSelectionTests {
 
     // MARK: - 4. Another model's rows
 
-    /// Probes are counted as the `misses` delta of the fetching cache: every
-    /// probe that finds no payload under its hash is one `DiskCache.fetch`
-    /// miss, and the accepted candidate is not a miss.
+    /// Probes are counted as the `probeMisses` delta of the fetching cache:
+    /// every probe that finds no payload under its hash is one, and the
+    /// accepted candidate is none. A lookup that ends in a hit is no miss.
     ///
     /// Another model's rows hash to other keys by construction, so their
     /// lengths are not candidates: the fetch probes `[N, N-1]` and then the
@@ -243,6 +248,7 @@ struct DiskPrefixMatchSelectionTests {
             try #require(try Self.indexedTokenCounts(root).count == foreignLengths.count + 1)
 
             let before = try Self.diskStats(ours)
+            let probesBefore = try Self.probeMisses(ours)
             let hit = try #require(Self.diskMatch(ours.fetch(tokens: prompt)))
             let after = try Self.diskStats(ours)
 
@@ -250,7 +256,9 @@ struct DiskPrefixMatchSelectionTests {
             #expect(hit.remaining.count == 998)
             #expect(after.hits - before.hits == 1)
 
-            let probes = after.misses - before.misses
+            #expect(after.misses == before.misses)
+
+            let probes = try Self.probeMisses(ours) - probesBefore
             #expect(probes <= 3)
             // Not because nothing was probed: [N, N-1] always are.
             #expect(probes == 2)
@@ -282,11 +290,12 @@ struct DiskPrefixMatchSelectionTests {
             }
 
             let before = try Self.diskStats(coordinator)
+            let probesBefore = try Self.probeMisses(coordinator)
             let hit = try #require(Self.diskMatch(coordinator.fetch(tokens: prompt)))
-            let after = try Self.diskStats(coordinator)
             #expect(hit.matched == 37)
+            #expect(try Self.diskStats(coordinator).misses == before.misses)
             // [301, 300], then every decoy length (299 is one of them).
-            #expect(after.misses - before.misses == decoys.count + 2)
+            #expect(try Self.probeMisses(coordinator) - probesBefore == decoys.count + 2)
         }
     }
 
@@ -351,11 +360,12 @@ struct DiskPrefixMatchSelectionTests {
             #expect(Array(pages.joined()) == (ours + [37]).sorted(by: >))
 
             let before = try Self.diskStats(coordinator)
+            let probesBefore = try Self.probeMisses(coordinator)
             let hit = try #require(Self.diskMatch(coordinator.fetch(tokens: prompt)))
-            let after = try Self.diskStats(coordinator)
             #expect(hit.matched == 37)
+            #expect(try Self.diskStats(coordinator).misses == before.misses)
             // [N, N-1] and each of our 301 lengths; none of their 400.
-            #expect(after.misses - before.misses == 2 + 301)
+            #expect(try Self.probeMisses(coordinator) - probesBefore == 2 + 301)
         }
     }
 
@@ -589,7 +599,9 @@ struct DiskPrefixMatchSelectionTests {
             #expect(!coordinator.hasValidatedDiskEntry(tokens: longTokens))
             #expect(coordinator.hasDurableDiskEntry(tokens: Array(prompt.prefix(5))))
 
+            let probesBefore = try Self.probeMisses(coordinator)
             let second = try #require(Self.diskMatch(coordinator.fetch(tokens: prompt)))
+            let probes = try Self.probeMisses(coordinator) - probesBefore
             #expect(second.matched == 5)
             #expect(second.remaining == Array(prompt.dropFirst(5)))
             var restoredShort: [any KVCache] = [KVCacheSimple(), KVCacheSimple()]
@@ -598,9 +610,10 @@ struct DiskPrefixMatchSelectionTests {
                     second.arrays, into: &restoredShort, requirePromptBoundary: true) == 5)
             let afterShort = try Self.diskStats(coordinator)
             #expect(afterShort.hits - reported.hits == 1)
-            // Nothing was deleted, and the skipped probe is not a miss.
+            // Nothing was deleted, and the skipped candidate is not a probe.
             #expect(try Self.indexedTokenCounts(root) == [5, 11])
-            #expect(afterShort.misses - reported.misses == 2, "[N, N-1] only")
+            #expect(probes == 2, "[N, N-1] only")
+            #expect(afterShort.misses == reported.misses)
 
             // The turn ends: the engine stores the boundary with the cache it
             // really has. The payload is replaced and the mark is lifted.
@@ -1131,8 +1144,8 @@ struct DiskPrefixMatchSelectionTests {
 
     /// For a hybrid that needs a separate recurrent payload, a candidate with
     /// no companion state is refused — after its KV payload has been opened
-    /// and deserialized. The refusal is a miss to the caller and is counted
-    /// neither as a hit nor as a miss.
+    /// and deserialized. The refusal is a miss to the caller, and the whole
+    /// lookup is counted as one.
     @Test func hybridCompanionVetoLoadsThePayloadFirst() throws {
         try MLXMetalTestLock.withLock {
             let root = Self.makeRoot("veto")
@@ -1151,6 +1164,7 @@ struct DiskPrefixMatchSelectionTests {
             let readerDisk = try #require(reader.diskCache)
             try #require(!readerDisk.hasValidatedEntry(tokens: stored))
             let before = try Self.diskStats(reader)
+            let probesBefore = try Self.probeMisses(reader)
 
             guard case .miss = reader.fetch(tokens: prompt) else {
                 Issue.record("a hybrid hit was served without companion state")
@@ -1159,8 +1173,9 @@ struct DiskPrefixMatchSelectionTests {
             let after = try Self.diskStats(reader)
             #expect(readerDisk.hasValidatedEntry(tokens: stored), "the payload was not loaded")
             #expect(after.hits == before.hits)
-            // [N, N-1] found nothing; the vetoed candidate is not a miss.
-            #expect(after.misses - before.misses == 2)
+            // [N, N-1] found nothing; the vetoed candidate had its payload.
+            #expect(try Self.probeMisses(reader) - probesBefore == 2)
+            #expect(after.misses - before.misses == 1)
         }
     }
 
