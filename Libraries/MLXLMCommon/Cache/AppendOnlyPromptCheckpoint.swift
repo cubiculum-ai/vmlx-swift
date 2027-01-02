@@ -178,12 +178,14 @@ func appendOnlyPrefix(_ layer: KVCache, count: Int, owned: Bool) -> KVCache? {
     return nil
 }
 
-func compactPromptPrefix(_ cache: [KVCache], count: Int) -> [KVCache]? {
+func compactPromptPrefix(_ cache: [KVCache], count: Int, owned: Bool = true) -> [KVCache]? {
     guard count > 0 else { return nil }
     var result: [KVCache] = []
+    var needsEval = false
     for layer in cache {
-        if let prefix = appendOnlyPrefix(layer, count: count, owned: true) {
+        if let prefix = appendOnlyPrefix(layer, count: count, owned: owned) {
             result.append(prefix)
+            if owned { needsEval = true }
         } else {
             // Recurrent and custom topologies keep their established restore
             // policy; this helper is only a trim path, never a state rewind.
@@ -192,8 +194,11 @@ func compactPromptPrefix(_ cache: [KVCache], count: Int) -> [KVCache]? {
             let trim = layer.offset - count
             guard copy.trim(trim) == trim else { return nil }
             result.append(copy)
+            needsEval = true
         }
     }
-    MLX.eval(result)
+    if needsEval {
+        MLX.eval(result)
+    }
     return result
 }

@@ -557,6 +557,12 @@ extension LaneQMM {
         guard !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape) else {
             return nil
         }
+        if x.ndim >= 2, x.size / max(1, x.dim(-1)) >= AffinePrefillInt8NAX.twoStageMinRows,
+            let pq = AffinePrefillInt8NAX.quantizeInput(x, outlierGuard: true),
+            let naxFused = AffinePrefillInt8NAX.fusedGateUpGeGLUPreQuantized(pq, gate: gate, up: up)
+        {
+            return naxFused
+        }
         return UniversalQ4FusedKernels.q4MultiRowGateUpAct(x, gate: gate, up: up, activation: .geglu)
     }
 
@@ -743,8 +749,8 @@ extension LaneQMM {
     /// how many proposals are accepted. Off the GPU it installs nothing and leaves the drafter unmarked, as
     /// ``installForDFlash2Target`` does.
     public static func installForDFlash2Drafter(_ drafter: Any) {
-        guard ProcessInfo.processInfo.environment["VMLX_LANE_QMM"] != "0",
-            ProcessInfo.processInfo.environment["VMLX_LANE_QMM_DRAFTER"] != "0",
+        guard RuntimeEnvironment.value("VMLX_LANE_QMM") != "0",
+            RuntimeEnvironment.value("VMLX_LANE_QMM_DRAFTER") != "0",
             Device.defaultDevice().deviceType == .gpu,
             let module = drafter as? Module
         else { return }

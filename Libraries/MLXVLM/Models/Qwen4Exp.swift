@@ -6668,6 +6668,14 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     /// Exact custom tensor names (tq2_* / jt_*) owned by the mapped banks (empty for affine bundles).
     let customRoutedTensorNames: Set<String>
 
+    /// On M5+ NAX, JANGH/JANGHT bundles (e.g. Stego-1.0-preview-JANGHT) lose 20-40% decode and ~22%
+    /// prefill when `LaneQuantizedLinear` wraps dense f16-scale projections (2-launch xsum+main16
+    /// padding M=4..7 to 16). Keep `LaneQMM` off on M5+ for custom-routed bundles while preserving
+    /// `Metal3LaneQMM` on M1-M4 (`!LaneQMM.available()`) and existing affine Qwen4 behavior.
+    public var laneQMMEnabled: Bool {
+        !LaneQMM.available() || customRoutedTensorNames.isEmpty
+    }
+
     /// JANGT trellis experts: the sub-2-bit port (K = 1 / 1.5 units, masked tail block for the 640-wide down input)
     /// changed the decoded expert outputs versus the earlier trellis kernels, so a prompt cache written by those
     /// kernels must not restore into this runtime. Absent for affine and JANGH-only bundles.
@@ -7660,6 +7668,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
     }
 
     public func projectToLogits(_ headInput: MLXArray) -> MLXArray {
+        let headInput = PrefillLastRowLogitsScope.sliceHiddenForLogits(headInput)
         // Verify-tile (workplan W2a): at verify width every lm_head row costs
         // a full qmv stream of the 5120x248320 head; padding M to the NAX
         // tile streams it once for all rows. Off by default.
@@ -7890,7 +7899,9 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
         let nPrefill = 64
         let prefillTokens = (0 ..< nPrefill).map { Int32(100 + (($0 * 7) % min(1000, vocab - 101))) }
         let prefillIds = MLXArray(prefillTokens).reshaped(1, nPrefill)
-        let pre = nativeBackboneForward(prefillIds, cache: scratchCache)
+        let pre = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+            nativeBackboneForward(prefillIds, cache: scratchCache)
+        }
         let arIds = MLXArray([Int32(105)]).reshaped(1, 1)
         let ar = nativeAutoregressiveBackboneForward(arIds, cache: scratchCache)
         MLX.eval(pre.logits, pre.hiddenStates, ar.logits, ar.hiddenStates)
@@ -7920,9 +7931,10 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
             }
             MLX.eval(draftSub.logits, draftSub.hiddenStates)
         }
-        // 3. Linear-chain verify across W=[4, 3, 2, 5, 6, 8] to compile all multi-row verify PSOs.
+        // 3. Linear-chain verify across D3/D2/D1 (W=[4, 3, 2]) so Turn 1 hits warm PSOs
+        //    across initial and downshifted rungs without compiling unused high rungs at load.
         var sampleLogits: MLXArray?
-        for width in [4, 3, 2, 5, 6, 8] {
+        for width in [4, 3, 2] {
             let tokens = (0 ..< width).map { 120 + $0 * 3 }
             let verifyIds = MLXArray(tokens.map(Int32.init)).reshaped(1, width)
             let verified = NativeMTPVerifyTokenHint.$tokens.withValue(tokens) {

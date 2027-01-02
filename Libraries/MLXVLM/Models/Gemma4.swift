@@ -497,7 +497,12 @@ private class VisionMLP: Module {
         _downProj.wrappedValue = Linear(cfg.intermediateSize, cfg.hiddenSize, bias: false)
         super.init()
     }
-    func callAsFunction(_ x: MLXArray) -> MLXArray { downProj(safeGeluApproximate(gateProj(x)) * upProj(x)) }
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpGeGLU(x, gate: gateProj, up: upProj) {
+            return downProj(fused)
+        }
+        return downProj(safeGeluApproximate(gateProj(x)) * upProj(x))
+    }
 }
 
 private class VisionBlock: Module {

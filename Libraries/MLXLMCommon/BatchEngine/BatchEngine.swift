@@ -2884,6 +2884,7 @@ public actor BatchEngine {
 
         // Reported only now: a loaded state may have been thrown away or shortened above.
         let reusedPromptUnits = max(0, totalPromptUnits - inputForPrepare.text.tokens.size)
+        slot.restoredPromptTokenCount = reusedPromptUnits
         if let loadedRestoreDetail, reusedPromptUnits > 0 {
             slot.continuation.yield(.prefillProgress(PrefillProgress(
                 stage: .cacheRestore,
@@ -4603,7 +4604,10 @@ public actor BatchEngine {
                     || slot.cacheSaltPlan?.prefixRowsAreMediaIndependent(boundary: tokens.count) == true
                 let trimCount = storageSnapshotTokenCount - tokens.count
                 if keepsMedia, canTrimPromptCache(storageTopologySnapshot) {
-                    if let trimmed = compactPromptPrefix(storageTopologySnapshot, count: tokens.count) {
+                    let canZeroCopy = storageTopologySnapshot.allSatisfy(AppendOnlyPromptCheckpoint.isAppendOnly)
+                    if let trimmed = compactPromptPrefix(
+                        storageTopologySnapshot, count: tokens.count, owned: !canZeroCopy)
+                    {
                         return trimmed
                     }
                 }
@@ -4798,6 +4802,22 @@ public actor BatchEngine {
             }
 
 
+            let generatedBoundaryTokensPreCheck = promptTokens + slot.generatedTokenIds
+                + (slot.forwardedEOSTokenID.map { [$0] } ?? [])
+            let willStorePostAnswerBoundary = slot.originalInput.cachePromptIntent != .reusablePrefixWarmup
+                && reason == .stop
+                && !slot.disablesGeneratedCacheBoundary
+                && !containsUnprovenZayaTurboQuantDiskState(slot.cache)
+                && !slot.generatedTokenIds.isEmpty
+                && cacheCoversTokenCount(generatedBoundaryTokensPreCheck.count, cache: slot.cache)
+            let skipShortSuffixAppendOnlyPromptStores = willStorePostAnswerBoundary
+                && slot.restoredPromptTokenCount > 0
+                && (promptTokens.count - slot.restoredPromptTokenCount)
+                    <= DFlash2TokenIterator.promptEntrySkipSuffixRows
+                && !slot.originalInput.hasMediaContent
+                && !coordinator.usesPagedTier
+                && storageTopologySnapshot.allSatisfy(AppendOnlyPromptCheckpoint.isAppendOnly)
+
             if !slot.cachePromptUsesPostPrepareKey {
                 let requiresDiskBackedRestore =
                     cacheRequiresDiskBackedCoordinatorRestore(storageTopologySnapshot)
@@ -4805,9 +4825,11 @@ public actor BatchEngine {
                 // resumes at the strip boundary and re-feeds only the reply marker.
                 let capturedStripBoundary =
                     sharedPromptStripBoundary.map { slot.prefillBoundaryCheckpoints[$0] != nil } ?? false
+                var storedDiskBackedSafePromptBoundary = slot.prefillStoredDiskSeed
                 if !usesCanonicalHybridBoundary,
                    !slot.prefillStoredDiskSeed,
                    !capturedStripBoundary,
+                   !skipShortSuffixAppendOnlyPromptStores,
                    !isReusablePrefixWarmup,
                    requiresDiskBackedRestore,
                    !shouldSkipDiskBackedToolPromptSeedBoundary(for: slot),
@@ -4826,6 +4848,7 @@ public actor BatchEngine {
                         tokens: Array(promptTokens.dropLast()),
                         snapshot: snapshot,
                         label: "disk-backed-safe-prompt-boundary")
+                    storedDiskBackedSafePromptBoundary = true
                 } else if requiresDiskBackedRestore,
                           shouldSkipDiskBackedToolPromptSeedBoundary(for: slot)
                 {
@@ -4835,14 +4858,19 @@ public actor BatchEngine {
                 }
                 let hasReusableNativeSWAPromptSeed =
                     !isReusablePrefixWarmup && slot.appendOnlyPromptCheckpoint != nil
-                    && cacheHasStandaloneRotatingWindowState(storageTopologySnapshot)
+                    && (cacheHasStandaloneRotatingWindowState(storageTopologySnapshot)
+                        || (requiresDiskBackedRestore
+                            && storedDiskBackedSafePromptBoundary
+                            && !coordinator.usesPagedTier))
                     && promptTokens.count > 1
-                    && coordinator.hasDurableDiskEntry(
-                        tokens: Array(promptTokens.dropLast()),
-                        mediaSalt: slot.cacheSalt(forBoundary: promptTokens.count - 1))
+                    && (storedDiskBackedSafePromptBoundary
+                        || coordinator.hasDurableDiskEntry(
+                            tokens: Array(promptTokens.dropLast()),
+                            mediaSalt: slot.cacheSalt(forBoundary: promptTokens.count - 1)))
             if let promptCacheSnapshot {
                 if !usesCanonicalHybridBoundary, shouldPersistExactWarmupPrompt,
-                   !hasReusableNativeSWAPromptSeed, !capturedStripBoundary {
+                   !hasReusableNativeSWAPromptSeed, !capturedStripBoundary,
+                   !skipShortSuffixAppendOnlyPromptStores {
                     storeCacheEntry(
                         tokens: promptTokens,
                         snapshot: promptCacheSnapshot,

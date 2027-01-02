@@ -2006,7 +2006,7 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
             return MLX.concatenated(
                 (0 ..< h.dim(1)).map { logits(h[0..., $0 ..< ($0 + 1), 0...]) }, axis: 1)
         } else {
-            out = lmHead(h).asType(.float32)
+            out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(h)).asType(.float32)
         }
         if let cap = args.finalLogitSoftcapping, cap > 0 {
             out = softcap(out, cap)

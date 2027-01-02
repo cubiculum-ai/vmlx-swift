@@ -102,6 +102,7 @@ struct BatchSlot {
     /// The exact N-1 boundary was accepted by the disk coordinator during
     /// prefill. Keep only this receipt, not a second full cache through decode.
     var prefillStoredDiskSeed = false
+    var restoredPromptTokenCount = 0
 
     /// The recurrent states prefill captured at its cuts, by prompt offset, for this request's cache stores.
     /// The companion cache holds them too, but it may have room for only one or two. Cleared at completion.

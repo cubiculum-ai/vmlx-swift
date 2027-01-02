@@ -543,6 +543,7 @@ class Hy3AffineMoE: Module, UnaryLayer {
 // MARK: - Logit head
 
 func hy3LMHead(_ hidden: MLXArray, _ lmHead: Linear) -> MLXArray {
+    let hidden = PrefillLastRowLogitsScope.sliceHiddenForLogits(hidden)
     if lmHead is QuantizedLinear {
         // `enable_lm_head_fp32`: the reference runtime casts activations to
         // fp32 before the quantized head matmul (jang_tools/hy3/model.py).
