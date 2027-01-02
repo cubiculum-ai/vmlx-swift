@@ -49,6 +49,27 @@ struct NativeMTPChainedDraftTests {
         }
     }
 
+    /// On a Mac with 16 GB, other heads get only the last 8,192 tokens of a longer prompt. On a larger one, run this
+    /// with `VMLX_EMULATE_PHYSICAL_MEMORY_GIB=16`.
+    @Test("A long prompt primes chained heads from its first token, on a small Mac too")
+    func longPromptPrimesWhole() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let count = 8_192 + 600
+            let model = ChainedTarget(available: 3)
+            var parameters = GenerateParameters(maxTokens: 20, temperature: 0)
+            parameters.draftStrategy = .nativeMTP(depth: 3)
+            var iterator = try NativeMTPTokenIterator(
+                input: LMInput(tokens: MLXArray((0 ..< count).map { Int32(ChainedTarget.token(at: $0)) })),
+                model: model, parameters: parameters, depth: 3)
+            var tokens: [Int] = []
+            while tokens.count < 20, let token = iterator.next() { tokens.append(token) }
+
+            #expect(tokens == (0 ..< 20).map { ChainedTarget.token(at: count + $0) })
+            #expect(iterator.promptPrimedRows == count)
+            #expect(model.segments.first?.first?.position == 0, "primed from the first prompt position")
+        }
+    }
+
     @Test("Through the governor's demotions, pauses and resumes a chained drafter keeps one head history")
     func pausesKeepHistory() throws {
         try Device.withDefaultDevice(.cpu) {
@@ -141,7 +162,15 @@ private final class ChainedTarget: Module, LanguageModel, NativeMTPChainedDraftM
     }
 
     func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws -> PrepareResult {
-        .tokens(input.text)
+        // A long prompt is read in pieces, and the primer gets each of them, as in the real models.
+        var rest = input.text.tokens.reshaped(-1)
+        while rest.size > 512 {
+            let piece = rest[..<512].reshaped(1, 512)
+            let output = nativeBackboneForward(piece, cache: cache)
+            NativeMTPPromptPrimer.current?.fold(hidden: output.hiddenStates, tokens: piece)
+            rest = rest[512...]
+        }
+        return .tokens(LMInput.Text(tokens: rest))
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
