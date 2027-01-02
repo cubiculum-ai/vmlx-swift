@@ -208,17 +208,34 @@ struct NativeMTPDepthChooser {
             lastTimed[cycleDepth] = cycles
         }
         let top = Swift.max(1, Swift.min(maximumDepth, ceiling))
-        let candidates = Array(1 ... top)
-        if let unseen = candidates.first(where: { costs.cost(of: $0, bucket: costBucket) == nil }) {
-            depth = unseen
+        let clampedCurrent = Swift.min(Swift.max(1, depth), top)
+        if costs.cost(of: clampedCurrent, bucket: costBucket) == nil {
+            depth = clampedCurrent
             return
         }
+        if clampedCurrent < top,
+            costs.cost(of: clampedCurrent + 1, bucket: costBucket) == nil,
+            expectedTokens(clampedCurrent + 1) - expectedTokens(clampedCurrent) >= 0.28
+        {
+            depth = clampedCurrent + 1
+            return
+        }
+        if clampedCurrent > 1,
+            costs.cost(of: clampedCurrent - 1, bucket: costBucket) == nil,
+            expectedTokens(clampedCurrent) < 1.0 + 0.65 * Double(clampedCurrent)
+        {
+            depth = clampedCurrent - 1
+            return
+        }
+        let candidates = Array(1 ... top)
         let rates: [(Int, Double)] = candidates.compactMap { d in
             guard let c = effectiveCost(of: d, ceiling: top), c > 0 else { return nil }
             return (d, expectedTokens(d) / c)
         }
-        guard let (best, bestRate) = rates.max(by: { $0.1 < $1.1 }) else { return }
-        let clampedCurrent = Swift.min(depth, top)
+        guard let (best, bestRate) = rates.max(by: { $0.1 < $1.1 }) else {
+            depth = clampedCurrent
+            return
+        }
         let chosen: Int
         if best != clampedCurrent,
             let curRate = rates.first(where: { $0.0 == clampedCurrent })?.1,

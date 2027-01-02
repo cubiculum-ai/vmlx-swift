@@ -671,6 +671,15 @@ public actor BatchEngine {
                     generationFailure: GenerationFailure(
                         stage: .preparation, cause: error.localizedDescription))
             }
+        } else if let constraint = parameters.toolChoiceConstraint,
+            ToolChoiceGrammar.canConstrain(
+                constraint: constraint,
+                format: context.configuration.toolCallFormat ?? .json,
+                toolSchemas: input.toolSchemas,
+                tokenizer: context.tokenizer,
+                stopTokenIDs: stopTokenIDs)
+        {
+            parameters.draftStrategy = nil
         }
         do {
             _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
@@ -796,6 +805,15 @@ public actor BatchEngine {
                     generationFailure: GenerationFailure(
                         stage: .preparation, cause: error.localizedDescription))
             }
+        } else if let constraint = parameters.toolChoiceConstraint,
+            ToolChoiceGrammar.canConstrain(
+                constraint: constraint,
+                format: context.configuration.toolCallFormat ?? .json,
+                toolSchemas: input.toolSchemas,
+                tokenizer: context.tokenizer,
+                stopTokenIDs: stopTokenIDs)
+        {
+            parameters.draftStrategy = nil
         }
         do {
             _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
@@ -877,16 +895,21 @@ public actor BatchEngine {
             parameters.reasoningBudgetOpenTokenIDs = budget.openTokenIDs
         }
         if parameters.draftStrategy?.usesNativeMTP == true {
-            guard canStartExclusiveSoloPath else {
-                Self.logger.error(
-                    "Rejected BatchEngine.generate native MTP request: native MTP is an exclusive solo path until batched/paged native-MTP scheduling lands."
-                )
-                return cancelledGenerationStream(promptTokenCount: input.text.tokens.size)
+            if canStartExclusiveSoloPath {
+                return startSoloFastPath(
+                    input: input,
+                    parameters: parameters,
+                    promptTail: promptTail)
             }
-            return startSoloFastPath(
-                input: input,
-                parameters: parameters,
-                promptTail: promptTail)
+            // Another request owns the engine. Native MTP is an exclusive solo
+            // path (its draft/verify cycle owns the target cache), so serve this
+            // request on the ordinary batched AR path instead of cancelling it.
+            // Callers wanting native MTP on every concurrent request serialize
+            // through a host-side solo lease (matching DFlash 2 and dSpark).
+            Self.logger.notice(
+                "BatchEngine.generate native MTP request decodes autoregressively: the engine is serving another request and native MTP is an exclusive solo path."
+            )
+            parameters.draftStrategy = nil
         }
         // DFlash 2 is exclusive for the same reason native MTP is: it owns
         // the target's cache across a draft/verify/rollback cycle, which a
@@ -1637,6 +1660,9 @@ public actor BatchEngine {
                 let deferredContinuation = continuation
                 let schemaTokenizer = context.tokenizer
                 let schemaStopIDs = stopTokenIDs
+                let deferredToolCallFormat = context.configuration.toolCallFormat
+                let deferredReasoningParserName = context.configuration.reasoningParserName
+                let deferredPromptTail = promptTail
                 let makeIterator: @Sendable () throws -> any TokenIteratorProtocol = {
                     let (deferredInput, deferredModel, deferredCoordinator) =
                         deferredInputs.consume()
@@ -1650,7 +1676,12 @@ public actor BatchEngine {
                         skipDiskBackedToolPromptSeedBoundary: deferredSkipSeedBoundary,
                         prefillProgressHandler: { progress in
                             deferredContinuation.yield(.prefillProgress(prefillGate.clamp(progress)))
-                        }, tokenizer: schemaTokenizer, stopTokenIDs: schemaStopIDs)
+                        },
+                        tokenizer: schemaTokenizer,
+                        stopTokenIDs: schemaStopIDs,
+                        toolCallFormat: deferredToolCallFormat,
+                        reasoningParserName: deferredReasoningParserName,
+                        promptTail: deferredPromptTail)
                 }
                 (sourceStream, generationTask) = generateTaskDeferred(
                     promptTokenCount: promptTokenCount,
@@ -2042,6 +2073,12 @@ public actor BatchEngine {
         if MLXAllocatorPolicy.shouldDrainDiskWritesBeforeRestore() {
             cacheCoordinator?.nativeMTPHeadRows.pruneToLatest()
         }
+        // When SSD-backed SSM persistence is active, trim RAM-hydrated SSM snapshots
+        // down to the latest active entry once idle so multi-turn hybrid conversations
+        // cannot accumulate stale SSM buffers in physical memory.
+        if cacheCoordinator?.ssmStateCache.diskStore != nil {
+            cacheCoordinator?.ssmStateCache.trimToLatest()
+        }
         SchedulingMemoryFloor.relaxIfNeeded()
         Memory.clearCache()
         stepsSinceMemoryPurge = 0
@@ -2263,6 +2300,23 @@ public actor BatchEngine {
                                 stage: .preparation, cause: error.localizedDescription))
                     continue
                 }
+            } else if let constraint = request.parameters.toolChoiceConstraint,
+                request.input.toolSchemas?.isEmpty == false
+            {
+                let promptTail = _decodePromptTail(
+                    input: request.input, tokenizer: context.tokenizer, tokens: 64) ?? ""
+                if let toolProcessor = ToolChoiceLogitProcessor.makeIfSupported(
+                    constraint: constraint,
+                    format: context.configuration.toolCallFormat ?? .json,
+                    toolSchemas: request.input.toolSchemas,
+                    tokenizer: context.tokenizer,
+                    stopTokenIDs: stopTokenIDs,
+                    reasoningParserName: context.configuration.reasoningParserName,
+                    promptTail: promptTail,
+                    base: slot.processor)
+                {
+                    slot.processor = toolProcessor
+                }
             }
             if NaNLogitsTrace.isEnabled {
                 slot.nanTrace = NaNLogitsTrace(
@@ -2404,6 +2458,8 @@ public actor BatchEngine {
         // misses. RotatingKVCache is still skipped because its sliding-window
         // semantics are incompatible with partial restore.
         var inputForPrepare = slot.originalInput
+        // The cache tier of a state that was loaded, whether or not it is kept.
+        var loadedRestoreDetail: String?
         // Aligned prefill: the same plan with or without a coordinator (see TokenIterator).
         slot.alignedPrefillPlan = AlignedPrefill.plan(
             model: context.model, cache: slot.cache, promptTokenIds: slot.cachePromptTokenIds,
@@ -2503,11 +2559,7 @@ public actor BatchEngine {
                                     ssm, into: slot.cache, boundary: matchedTokens)
                             }
                             restored = true
-                            slot.continuation.yield(.prefillProgress(PrefillProgress(
-                                stage: .cacheRestore,
-                                completedUnitCount: min(restoredTokens, totalPromptUnits),
-                                totalUnitCount: totalPromptUnits,
-                                detail: detail.rawValue)))
+                            loadedRestoreDetail = detail.rawValue
                             Self.logger.info(
                                 "Cache \(detail.rawValue) hit for slot \(slot.id): restored \(restoredTokens) tokens, prefilling \(remaining.count) remaining"
                             )
@@ -2586,11 +2638,7 @@ public actor BatchEngine {
                             // (The eval itself runs above, inside the
                             // MLXCacheIOLock region.)
                             restored = true
-                            slot.continuation.yield(.prefillProgress(PrefillProgress(
-                                stage: .cacheRestore,
-                                completedUnitCount: min(diskRestored, totalPromptUnits),
-                                totalUnitCount: totalPromptUnits,
-                                detail: detail.rawValue)))
+                            loadedRestoreDetail = detail.rawValue
                             Self.logger.info(
                                 "Cache \(detail.rawValue) hit for slot \(slot.id): restored \(diskRestored) tokens from disk, prefilling \(remaining.count) remaining"
                             )
@@ -2834,11 +2882,23 @@ public actor BatchEngine {
             }
         }
 
+        // Reported only now: a loaded state may have been thrown away or shortened above.
+        let reusedPromptUnits = max(0, totalPromptUnits - inputForPrepare.text.tokens.size)
+        slot.restoredPromptTokenCount = reusedPromptUnits
+        if let loadedRestoreDetail, reusedPromptUnits > 0 {
+            slot.continuation.yield(.prefillProgress(PrefillProgress(
+                stage: .cacheRestore,
+                completedUnitCount: reusedPromptUnits,
+                totalUnitCount: totalPromptUnits,
+                detail: loadedRestoreDetail)))
+        }
+
         slot.prefillCacheLookupDone = true
         slot.pendingPrefillInput = inputForPrepare
         slot.canonicalPrefillStart = slot.cache.allSatisfy { $0.offset == 0 }
             && inputForPrepare.text.tokens.size == slot.cachePromptTokenIds.count
-        let reserveUntil = slot.cachePromptTokenIds.count
+        let reserveUntil =
+            slot.cachePromptTokenIds.count + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in slot.cache {
             (layer as? AppendOnlyRowsCache)?.reserveRows(until: reserveUntil)
         }
@@ -3171,17 +3231,19 @@ public actor BatchEngine {
                     }
                     do {
                         try withError { innerError in
-                            let prepared = try context.model.prepare(
-                                head,
-                                cache: slot.cache,
-                                windowSize: chunkLen)
-                            try innerError.check()
-                            if case .tokens(let remainingChunk) = prepared {
-                                _ = context.model(
-                                    remainingChunk[text: .newAxis],
+                            try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                                let prepared = try context.model.prepare(
+                                    head,
                                     cache: slot.cache,
-                                    state: nil)
+                                    windowSize: chunkLen)
                                 try innerError.check()
+                                if case .tokens(let remainingChunk) = prepared {
+                                    _ = context.model(
+                                        remainingChunk[text: .newAxis],
+                                        cache: slot.cache,
+                                        state: nil)
+                                    try innerError.check()
+                                }
                             }
                             MLX.eval(slot.cache)
                             try innerError.check()
@@ -3274,17 +3336,19 @@ public actor BatchEngine {
                         let split = splitPrefillInputBeforeFinalToken(inputForPrepare)
                     {
                         if let head = split.head {
-                            let headResult = try context.model.prepare(
-                                head,
-                                cache: slot.cache,
-                                windowSize: slot.prefillStepSize)
-                            try error.check()
-                            if case .tokens(let remainingHead) = headResult {
-                                _ = context.model(
-                                    remainingHead[text: .newAxis],
+                            try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                                let headResult = try context.model.prepare(
+                                    head,
                                     cache: slot.cache,
-                                    state: nil)
+                                    windowSize: slot.prefillStepSize)
                                 try error.check()
+                                if case .tokens(let remainingHead) = headResult {
+                                    _ = context.model(
+                                        remainingHead[text: .newAxis],
+                                        cache: slot.cache,
+                                        state: nil)
+                                    try error.check()
+                                }
                             }
                         }
                         MLX.eval(slot.cache)
@@ -3317,13 +3381,15 @@ public actor BatchEngine {
                             guard let split = splitPrefillInput(remaining, at: cut - consumed, of: slot),
                                 let head = split.head
                             else { continue }
-                            let result = try context.model.prepare(
-                                head, cache: slot.cache, windowSize: slot.prefillStepSize)
-                            try error.check()
-                            if case .tokens(let remainingHead) = result {
-                                _ = context.model(
-                                    remainingHead[text: .newAxis], cache: slot.cache, state: nil)
+                            try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                                let result = try context.model.prepare(
+                                    head, cache: slot.cache, windowSize: slot.prefillStepSize)
                                 try error.check()
+                                if case .tokens(let remainingHead) = result {
+                                    _ = context.model(
+                                        remainingHead[text: .newAxis], cache: slot.cache, state: nil)
+                                    try error.check()
+                                }
                             }
                             MLX.eval(slot.cache)
                             try error.check()
@@ -3405,8 +3471,10 @@ public actor BatchEngine {
                 // LLM path: prepare() consumed all but the last chunk, returned remaining tokens.
                 // Run the last chunk through the model to get logits for the first decode token.
                 let result = try withError { error in
-                    let output = context.model(
-                        remainingText[text: .newAxis], cache: slot.cache, state: nil)
+                    let output = PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                        context.model(
+                            remainingText[text: .newAxis], cache: slot.cache, state: nil)
+                    }
                     try error.check()
                     try validatePreparedLogitsForSampling(output.logits)
                     MLX.eval(slot.cache)
@@ -3886,6 +3954,7 @@ public actor BatchEngine {
     private func slotSupportsDoubleBuffer(_ slot: BatchSlot) -> Bool {
         Self.batchDoubleBufferEnabled
             && slot.parameters.jsonSchema == nil
+            && slot.parameters.toolChoiceConstraint == nil
             && slot.nanTrace == nil
             && slot.compiledForward == nil
     }
@@ -4553,7 +4622,11 @@ public actor BatchEngine {
                     || slot.cacheSaltPlan?.prefixRowsAreMediaIndependent(boundary: tokens.count) == true
                 let trimCount = storageSnapshotTokenCount - tokens.count
                 if keepsMedia, canTrimPromptCache(storageTopologySnapshot) {
-                    if let trimmed = compactPromptPrefix(storageTopologySnapshot, count: tokens.count) {
+                    let canZeroCopy = storageTopologySnapshot.allSatisfy(AppendOnlyPromptCheckpoint.isAppendOnly)
+                    if let trimmed = compactPromptPrefix(
+                        storageTopologySnapshot, count: tokens.count, owned: !canZeroCopy)
+                    {
+                        slot.cacheSaltPlan?.setMediaPositionOffset(of: trimmed, cutAt: tokens.count)
                         return trimmed
                     }
                 }
@@ -4591,6 +4664,7 @@ public actor BatchEngine {
                             }
                         }
                         if trimmedAll {
+                            slot.cacheSaltPlan?.setMediaPositionOffset(of: rebuilt, cutAt: tokens.count)
                             restoreSSMStates(
                                 states, into: rebuilt, boundary: tokens.count)
                             MLX.eval(rebuilt)
@@ -4720,10 +4794,12 @@ public actor BatchEngine {
                         // ZAYA CCA reads B/T from activation rank and traps
                         // on a 1D token tensor during coordinator-only
                         // history-boundary cache rederive.
-                        _ = context.model(
-                            remaining[text: .newAxis],
-                            cache: cache,
-                            state: nil)
+                        PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
+                            _ = context.model(
+                                remaining[text: .newAxis],
+                                cache: cache,
+                                state: nil)
+                        }
                     case .logits:
                         break
                     }
@@ -4747,6 +4823,22 @@ public actor BatchEngine {
             }
 
 
+            let generatedBoundaryTokensPreCheck = promptTokens + slot.generatedTokenIds
+                + (slot.forwardedEOSTokenID.map { [$0] } ?? [])
+            let willStorePostAnswerBoundary = slot.originalInput.cachePromptIntent != .reusablePrefixWarmup
+                && reason == .stop
+                && !slot.disablesGeneratedCacheBoundary
+                && !containsUnprovenZayaTurboQuantDiskState(slot.cache)
+                && !slot.generatedTokenIds.isEmpty
+                && cacheCoversTokenCount(generatedBoundaryTokensPreCheck.count, cache: slot.cache)
+            let skipShortSuffixAppendOnlyPromptStores = willStorePostAnswerBoundary
+                && slot.restoredPromptTokenCount > 0
+                && (promptTokens.count - slot.restoredPromptTokenCount)
+                    <= DFlash2TokenIterator.promptEntrySkipSuffixRows
+                && !slot.originalInput.hasMediaContent
+                && !coordinator.usesPagedTier
+                && storageTopologySnapshot.allSatisfy(AppendOnlyPromptCheckpoint.isAppendOnly)
+
             if !slot.cachePromptUsesPostPrepareKey {
                 let requiresDiskBackedRestore =
                     cacheRequiresDiskBackedCoordinatorRestore(storageTopologySnapshot)
@@ -4754,9 +4846,11 @@ public actor BatchEngine {
                 // resumes at the strip boundary and re-feeds only the reply marker.
                 let capturedStripBoundary =
                     sharedPromptStripBoundary.map { slot.prefillBoundaryCheckpoints[$0] != nil } ?? false
+                var storedDiskBackedSafePromptBoundary = slot.prefillStoredDiskSeed
                 if !usesCanonicalHybridBoundary,
                    !slot.prefillStoredDiskSeed,
                    !capturedStripBoundary,
+                   !skipShortSuffixAppendOnlyPromptStores,
                    !isReusablePrefixWarmup,
                    requiresDiskBackedRestore,
                    !shouldSkipDiskBackedToolPromptSeedBoundary(for: slot),
@@ -4775,6 +4869,7 @@ public actor BatchEngine {
                         tokens: Array(promptTokens.dropLast()),
                         snapshot: snapshot,
                         label: "disk-backed-safe-prompt-boundary")
+                    storedDiskBackedSafePromptBoundary = true
                 } else if requiresDiskBackedRestore,
                           shouldSkipDiskBackedToolPromptSeedBoundary(for: slot)
                 {
@@ -4784,14 +4879,19 @@ public actor BatchEngine {
                 }
                 let hasReusableNativeSWAPromptSeed =
                     !isReusablePrefixWarmup && slot.appendOnlyPromptCheckpoint != nil
-                    && cacheHasStandaloneRotatingWindowState(storageTopologySnapshot)
+                    && (cacheHasStandaloneRotatingWindowState(storageTopologySnapshot)
+                        || (requiresDiskBackedRestore
+                            && storedDiskBackedSafePromptBoundary
+                            && !coordinator.usesPagedTier))
                     && promptTokens.count > 1
-                    && coordinator.hasDurableDiskEntry(
-                        tokens: Array(promptTokens.dropLast()),
-                        mediaSalt: slot.cacheSalt(forBoundary: promptTokens.count - 1))
+                    && (storedDiskBackedSafePromptBoundary
+                        || coordinator.hasDurableDiskEntry(
+                            tokens: Array(promptTokens.dropLast()),
+                            mediaSalt: slot.cacheSalt(forBoundary: promptTokens.count - 1)))
             if let promptCacheSnapshot {
                 if !usesCanonicalHybridBoundary, shouldPersistExactWarmupPrompt,
-                   !hasReusableNativeSWAPromptSeed, !capturedStripBoundary {
+                   !hasReusableNativeSWAPromptSeed, !capturedStripBoundary,
+                   !skipShortSuffixAppendOnlyPromptStores {
                     storeCacheEntry(
                         tokens: promptTokens,
                         snapshot: promptCacheSnapshot,

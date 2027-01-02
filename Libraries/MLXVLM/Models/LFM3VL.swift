@@ -334,7 +334,8 @@ enum LFM3VLVision {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            w2(silu(w1(x)) * w3(x))
+            if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: w1, up: w3) { return w2(fused) }
+        return w2(silu(w1(x)) * w3(x))
         }
     }
 
@@ -525,7 +526,7 @@ public final class LFM3VL: Module, VLMModel, KVCacheDimensionProvider, ModalityB
     {
         let embeddings = try inputEmbeddings(for: input)
         let logits = try chunkedPrefillEmbedding(
-            inputEmbedding: embeddings, cache: cache, prefillStepSize: windowSize ?? 512
+            inputEmbedding: embeddings, cache: cache, model: self, prefillStepSize: windowSize ?? 512
         ) { chunk in
             languageModel.logits(nil, cache: cache, inputEmbeddings: chunk, lastPositionOnly: true)
         }

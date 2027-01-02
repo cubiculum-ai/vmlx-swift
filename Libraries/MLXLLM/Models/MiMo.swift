@@ -98,7 +98,8 @@ class MiMoMLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) { return down(fused) }
+        return down(silu(gate(x)) * up(x))
     }
 }
 
@@ -192,9 +193,9 @@ public class MiMoModel: Module, LLMModel, KVCacheDimensionProvider {
         let out = model(inputs, cache: cache)
 
         if let lmHead = lmHead {
-            return lmHead(out)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            return model.embedTokens.asLinear(out)
+            return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
     }
 

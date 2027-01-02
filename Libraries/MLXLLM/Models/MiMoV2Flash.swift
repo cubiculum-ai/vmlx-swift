@@ -40,8 +40,7 @@ func attentionWithCacheUpdateAndSinks(
         )
     }
 
-    // Quantized attention has no sinks: with sinks, a quantized cache is read as floats below.
-    if sinks == nil, let quantizedKVCache = cache as? QuantizedKVCacheProtocol {
+    if let quantizedKVCache = cache as? QuantizedKVCacheProtocol {
         let (quantizedKeys, quantizedValues) = quantizedKVCache.updateQuantized(
             keys: keys, values: values)
         return quantizedScaledDotProductAttention(
@@ -52,7 +51,8 @@ func attentionWithCacheUpdateAndSinks(
             mask: mask,
             groupSize: quantizedKVCache.groupSize,
             bits: quantizedKVCache.bits,
-            mode: quantizedKVCache.mode
+            mode: quantizedKVCache.mode,
+            sinks: sinks
         )
     } else {
         let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
@@ -76,7 +76,8 @@ private func groupExpertSelect(
     routedScalingFactor: Float,
     normTopkProb: Bool
 ) -> (MLXArray, MLXArray) {
-    var scores = sigmoid(gates)
+    // In bf16 nearly equal scores become ties.
+    var scores = sigmoid(gates.asType(.float32))
     let originalScores = scores
     scores = scores + eScoreCorrectionBias
 
@@ -444,7 +445,7 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let out = model(inputs, cache: cache)
-        return lmHead(out)
+        return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -583,6 +584,14 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
         return configuration.hybridLayerPattern.indices.map { layerIndex in
             if configuration.isSlidingLayer(layerIndex) {
                 return RotatingKVCache(maxSize: configuration.slidingWindowSize)
+            } else if configuration.addFullAttentionSinkBias {
+                if configuration.headDim == configuration.vHeadDim {
+                    return AttentionSinkKVCache(
+                        headCount: configuration.kvHeads,
+                        headDimension: configuration.headDim
+                    )
+                }
+                return NonQuantizableKVCacheSimple()
             } else {
                 return KVCacheSimple()
             }

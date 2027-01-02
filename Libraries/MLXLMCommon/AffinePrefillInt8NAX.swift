@@ -1230,10 +1230,11 @@ public enum AffinePrefillInt8NAX {
     /// computes `silu(g) * u` in registers — eliminates the full `[M, N]` BF16 `gateY` DRAM buffer
     /// (`-82 MB` peak RAM and `-1.83 ms/layer = -95 ms/52L` on Muse Glimmer 6M at `M = 2048`).
     private static func coopSinglePassFusedGUKernel(
-        outDType: DType, outlierGuard: Bool
+        outDType: DType, outlierGuard: Bool, geglu: Bool = false
     ) -> MLXFast.MLXFastKernel {
         let outT = metalType(outDType)
-        let name = "vmlx_aff_i8_coop_fgu_v1_og\(outlierGuard ? 1 : 0)_\(outT)"
+        let actTag = geglu ? "geglu" : "swiglu"
+        let name = "vmlx_aff_i8_coop_fgu_v1_\(actTag)_og\(outlierGuard ? 1 : 0)_\(outT)"
         lock.lock()
         if let cached = kernels[name] { lock.unlock(); return cached }
         lock.unlock()
@@ -1276,6 +1277,9 @@ public enum AffinePrefillInt8NAX {
                   }
             """ : ""
 
+        let actEpilogue = geglu
+            ? "const float cg = clamp(gv, -10.0f, 10.0f); const float t = precise::tanh(0.7978845608f * (cg + 0.044715f * cg * cg * cg)); const float act_g = (gv >= 10.0f) ? gv : ((gv <= -10.0f) ? 0.0f : (0.5f * gv * (1.0f + t))); y[(size_t)gr * N + gc] = \(outT)(act_g * uv);"
+            : "y[(size_t)gr * N + gc] = \(outT)((gv / (1.0f + fast::exp(-gv))) * uv);"
         let source = """
             const int M = meta[0], N = meta[1], K = meta[2];
             const uint3 tid = threadgroup_position_in_grid;
@@ -1324,7 +1328,7 @@ public enum AffinePrefillInt8NAX {
                   \(ogFold)
                   const float gv = ag * wsg_sh[lc];
                   const float uv = au * wsu_sh[lc];
-                  y[(size_t)gr * N + gc] = \(outT)((gv / (1.0f + fast::exp(-gv))) * uv);
+                  \(actEpilogue)
                 }
               }
             }
@@ -1642,6 +1646,73 @@ public enum AffinePrefillInt8NAX {
             weight: u.weight, scales: u.scales, biases: uBi,
             groupSize: u.groupSize, bits: u.bits, outlierGuard: q.outlierGuard,
             fusedSwiGLUGate: gateY)
+        return actY.reshaped(q.leadShape + [n])
+        #else
+        return nil
+        #endif
+    }
+
+    /// Single-pass Metal 4 NAX INT8xINT8->INT32 fused GeGLU (`geluApproximate(gate(x)) * up(x)`)
+    /// for Gemma 3 / Gemma 4 prefill when two-stage cooperative NAX is eligible.
+    public static func fusedGateUpGeGLUPreQuantized(
+        _ q: PreQuantizedInput,
+        gate: Linear,
+        up: Linear
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard enabled,
+            !CompiledDecodeTrace.isActive,
+            let g = gate as? QuantizedLinear, let u = up as? QuantizedLinear,
+            (g as? LaneQuantizedLinear)?.laneTiled != true,
+            (u as? LaneQuantizedLinear)?.laneTiled != true,
+            g.mode == .affine, u.mode == .affine,
+            g.bias == nil, u.bias == nil,
+            [2, 3, 4, 6, 8].contains(g.bits), [2, 3, 4, 6, 8].contains(u.bits),
+            [32, 64, 128].contains(g.groupSize), [32, 64, 128].contains(u.groupSize),
+            (g.scales.dtype == .float16 || g.scales.dtype == .bfloat16),
+            (u.scales.dtype == .float16 || u.scales.dtype == .bfloat16),
+            let gBi = g.biases, gBi.dtype == g.scales.dtype,
+            let uBi = u.biases, uBi.dtype == u.scales.dtype,
+            g.weight.dtype == .uint32, u.weight.dtype == .uint32,
+            g.weight.ndim == 2, u.weight.ndim == 2
+        else { return nil }
+        let k = q.width
+        let n = g.weight.dim(0)
+        guard n > 0, u.weight.dim(0) == n,
+            k % g.groupSize == 0, k % u.groupSize == 0,
+            g.weight.dim(1) == (k * g.bits) / 32, u.weight.dim(1) == (k * u.bits) / 32,
+            g.scales.shape == [n, k / g.groupSize], gBi.shape == g.scales.shape,
+            u.scales.shape == [n, k / u.groupSize], uBi.shape == u.scales.shape,
+            twoStageEligible(m: q.rows, n: n, k: k),
+            MLXAllocatorPolicy.workingSetHeadroomBytes() >= Swift.max(n * k * 6, 384 * 1024 * 1024)
+        else { return nil }
+        let metaW = MLXArray([Int32(n), Int32(k)])
+        let kDecG = rowNormWeightDecodeKernel(bits: g.bits, groupSize: g.groupSize, scaleDType: g.scales.dtype)
+        let kDecU = rowNormWeightDecodeKernel(bits: u.bits, groupSize: u.groupSize, scaleDType: u.scales.dtype)
+        let decG = kDecG(
+            [contiguous(g.weight), contiguous(g.scales), contiguous(gBi), metaW],
+            grid: (128, n, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[n, k], [n]],
+            outputDTypes: [.int8, .float32])
+        let decU = kDecU(
+            [contiguous(u.weight), contiguous(u.scales), contiguous(uBi), metaW],
+            grid: (128, n, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[n, k], [n]],
+            outputDTypes: [.int8, .float32])
+        let metaG = MLXArray([Int32(q.rows), Int32(n), Int32(k)])
+        let kFgu = coopSinglePassFusedGUKernel(outDType: q.outDType, outlierGuard: q.outlierGuard, geglu: true)
+        var args: [MLXArray] = [q.xq, q.xscale, decG[0], decG[1], decU[0], decU[1], metaG]
+        if q.outlierGuard, let oc = q.outCol, let ov = q.outVal {
+            args.append(contentsOf: [oc, ov])
+        }
+        let actY = kFgu(
+            args,
+            grid: (((q.rows + 255) / 256) * 256, (n + 63) / 64, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[q.rows, n]],
+            outputDTypes: [q.outDType])[0]
         return actY.reshaped(q.leadShape + [n])
         #else
         return nil

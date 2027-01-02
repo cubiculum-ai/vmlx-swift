@@ -24,6 +24,15 @@ import MLXNN
 /// `model(tokens)` callers 100% untouched.
 public enum PrefillLastRowLogitsScope {
     @TaskLocal public static var isActive = false
+
+    /// Slices a 3D `[B, S, D]` hidden tensor to its final sequence row `[B, 1, D]` when last-row
+    /// prefill logit slicing is active and full-sequence teacher-forced logits are not requested.
+    @inline(__always)
+    public static func sliceHiddenForLogits(_ hidden: MLXArray) -> MLXArray {
+        guard isActive, !PrefillEveryRowLogitsScope.isActive, hidden.ndim == 3, hidden.dim(1) > 1
+        else { return hidden }
+        return hidden[0..., (hidden.dim(1) - 1)..., 0...]
+    }
 }
 
 /// The opposite of ``PrefillLastRowLogitsScope``: for a caller of ``LanguageModel/prepare(_:cache:windowSize:)`` that reads
@@ -171,6 +180,10 @@ public struct GenerateParameters: Sendable {
     /// JSON Schema enforced by token masking for this request. No prompt or sampler rewriting.
     /// Constrained requests use autoregressive decoding until speculative matcher state is qualified.
     public var jsonSchema: String? = nil
+
+    /// Decoding-time tool-choice constraint (`required` or named function tool) for this request.
+    /// `nil` (default) leaves ordinary `auto` / `none` generation untouched.
+    public var toolChoiceConstraint: ToolChoiceConstraint? = nil
 
 
     /// Step size for processing the prompt
@@ -1948,8 +1961,11 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// storage can hand off the finished cache directly without a full-KV GPU copy.
     private let ownsCache: Bool
     public private(set) var generationFailure: GenerationFailure? = nil
+    private var enforcesSchemaCompletion = false
     public var structuredOutputComplete: Bool? {
-        (processor as? any ConstraintFailureReporting)?.constraintIsComplete
+        enforcesSchemaCompletion
+            ? (processor as? any ConstraintFailureReporting)?.constraintIsComplete
+            : nil
     }
 
     var processor: LogitProcessor?
@@ -2028,7 +2044,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     /// Original prepared input, retained for correctness-first re-derive of
     /// cache-prefix boundaries that cannot be produced by trimming.
-    let originalInput: LMInput
+    var originalInput: LMInput
 
     /// Parameters used to allocate compatible cache layers for boundary
     /// re-derive. This preserves rotating/sliding cache choices while the
@@ -2201,7 +2217,10 @@ public struct TokenIterator: TokenIteratorProtocol {
         prefillProgressHandler: (@Sendable (PrefillProgress) -> Void)? = nil,
         tokenizer: (any Tokenizer)? = nil,
         stopTokenIDs: Set<Int> = [],
-        extraLogitProcessor: (any LogitProcessor)? = nil
+        extraLogitProcessor: (any LogitProcessor)? = nil,
+        toolCallFormat: ToolCallFormat? = nil,
+        reasoningParserName: String? = nil,
+        promptTail: String? = nil
     ) throws {
         _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
 
@@ -2270,6 +2289,24 @@ public struct TokenIterator: TokenIteratorProtocol {
             self.processor = try JSONSchemaLogitProcessor(
                 schema: schema, tokenizer: tokenizer, stopTokenIDs: stopTokenIDs,
                 base: self.processor)
+            self.enforcesSchemaCompletion = true
+        } else if let toolChoiceConstraint = effectiveParameters.toolChoiceConstraint,
+            let tokenizer,
+            input.toolSchemas?.isEmpty == false
+        {
+            let resolvedTail = promptTail ?? _decodePromptTail(input: input, tokenizer: tokenizer, tokens: 64) ?? ""
+            if let toolProcessor = ToolChoiceLogitProcessor.makeIfSupported(
+                constraint: toolChoiceConstraint,
+                format: toolCallFormat ?? .json,
+                toolSchemas: input.toolSchemas,
+                tokenizer: tokenizer,
+                stopTokenIDs: stopTokenIDs,
+                reasoningParserName: reasoningParserName,
+                promptTail: resolvedTail,
+                base: self.processor)
+            {
+                self.processor = toolProcessor
+            }
         }
         self.sampler = effectiveParameters.sampler()
         MetalLiveBufferGuard.reportProjectedBufferPressure(
@@ -2836,7 +2873,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
         AlignedPrefill.install(self.alignedPrefillPlan, into: self.cache)
         let reservedPromptRows =
-            (self.cache.compactMap { ($0 as? KVCacheSimple)?.offset }.max() ?? 0)
+            (self.cache.map(\.offset).max() ?? 0)
             + inputForPrepare.text.tokens.size
             + MLXAllocatorPolicy.decodeReserveSlackRows()
         for layer in self.cache {
@@ -2895,6 +2932,9 @@ public struct TokenIterator: TokenIteratorProtocol {
             }
         }
         spillHybridStripBoundaryAfterPrefill()
+        if self.originalInput.hasMediaContent, cacheRequiresDiskBackedCoordinatorRestore(self.cache) {
+            self.originalInput = self.originalInput.strippingPreparedMediaPayloads()
+        }
         MemoryStageTrace.log(
             "prompt-snapshot", tokens: promptTokenCount,
             detail: promptCacheSnapshot == nil ? "none" : "retained")
@@ -2976,7 +3016,9 @@ public struct TokenIterator: TokenIteratorProtocol {
             }
             if cacheWillQuantize { return "KV quantization is active" }
             if state != nil { return "model forward state" }
-            if (input.image != nil || input.video != nil) && !target.dsparkSupportsPostMediaPrefill {
+            if (input.image != nil || input.video != nil || input.audio != nil)
+                && !target.dsparkSupportsPostMediaPrefill
+            {
                 return "media inputs"
             }
             if let why = target.dsparkCacheUnsupportedReason(cache) { return why }
@@ -3901,7 +3943,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         // preserve their first synchronous error before inspecting that array.
         let prepared = try withError { error in
             let result = try MLXPressGenerationProfile.time("prompt.model_prepare") {
-                try PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                try PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
                     try model.prepare(input, cache: cache, windowSize: windowSize)
                 }
             }
@@ -3918,7 +3960,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
             // evaluate the remainder of the prompt -- this primes the pump
             let result = try withError { error in
-                let result = PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                let result = PrefillLastRowLogitsScope.$isActive.withValue(!PrefillEveryRowLogitsScope.isActive) {
                     forwardUncompiled(previous: y)
                 }
                 // The remainder projection is part of preparation too. Check
@@ -4249,7 +4291,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
 
         let previousY = y
-        if (processor as? JSONSchemaLogitProcessor)?.isTerminated == true {
+        if (processor as? any ConstraintFailureReporting)?.constraintIsComplete == true {
             // EOS has already been sampled. Do not run the usual one-token lookahead
             // against a terminated grammar; return EOS to the standard stop handler.
             tokenCount += 1
@@ -5045,12 +5087,14 @@ public struct TokenIterator: TokenIteratorProtocol {
         let keepsMedia = !originalInput.hasMediaContent || boundaryInput.hasMediaContent
             || cacheSaltPlan.prefixRowsAreMediaIndependent(boundary: tokens.count)
         if keepsMedia, snapshotIsViews, let views = prefixViews(of: storageSnapshot, rows: tokens.count) {
+            cacheSaltPlan.setMediaPositionOffset(of: views, cutAt: tokens.count)
             return views
         }
         let trimCount = storageSnapshotTokenCount - tokens.count
         if keepsMedia, canTrimPromptCache(storageSnapshot) {
             let trimmed = storageSnapshot.map { $0.copy() }
             if trimPromptCache(trimmed, numTokens: trimCount) == trimCount {
+                cacheSaltPlan.setMediaPositionOffset(of: trimmed, cutAt: tokens.count)
                 MLX.eval(trimmed)
                 return trimmed
             }
@@ -5864,7 +5908,20 @@ public func generate(
 ) throws -> AsyncStream<Generation> {
     try validateStructuredOutputRequest(input: input, parameters: parameters, context: context)
     var parameters = parameters
-    if parameters.jsonSchema != nil { parameters.draftStrategy = nil }
+    let stopTokenIDs = buildStopTokenIds(
+        modelConfiguration: context.configuration, tokenizer: context.tokenizer)
+    if parameters.jsonSchema != nil {
+        parameters.draftStrategy = nil
+    } else if let constraint = parameters.toolChoiceConstraint,
+        ToolChoiceGrammar.canConstrain(
+            constraint: constraint,
+            format: context.configuration.toolCallFormat ?? .json,
+            toolSchemas: input.toolSchemas,
+            tokenizer: context.tokenizer,
+            stopTokenIDs: stopTokenIDs)
+    {
+        parameters.draftStrategy = nil
+    }
     _ = try AccelerationRuntime.resolveTextDecode(parameters.accelerationMode)
 
 
@@ -5992,8 +6049,10 @@ public func generate(
     let iterator = try TokenIterator(
         input: input, model: context.model, cache: cache, parameters: parameters,
         cacheCoordinator: cacheCoordinator, tokenizer: context.tokenizer,
-        stopTokenIDs: buildStopTokenIds(
-            modelConfiguration: context.configuration, tokenizer: context.tokenizer))
+        stopTokenIDs: stopTokenIDs,
+        toolCallFormat: context.configuration.toolCallFormat,
+        reasoningParserName: context.configuration.reasoningParserName,
+        promptTail: promptTail)
     let (stream, _) = generateTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
@@ -6285,7 +6344,9 @@ public func generateTokens(
         input: input, model: context.model, cache: cache, parameters: parameters,
         cacheCoordinator: cacheCoordinator, tokenizer: context.tokenizer,
         stopTokenIDs: buildStopTokenIds(
-            modelConfiguration: context.configuration, tokenizer: context.tokenizer))
+            modelConfiguration: context.configuration, tokenizer: context.tokenizer),
+        toolCallFormat: context.configuration.toolCallFormat,
+        reasoningParserName: context.configuration.reasoningParserName)
     let (stream, _) = generateTokenTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
@@ -6380,7 +6441,19 @@ public func generateTokensTask(
 ) throws -> (AsyncStream<TokenGeneration>, Task<Void, Never>) {
     try validateStructuredOutputRequest(input: input, parameters: parameters, context: context)
     var parameters = parameters
-    if parameters.jsonSchema != nil { parameters.draftStrategy = nil }
+    if parameters.jsonSchema != nil {
+        parameters.draftStrategy = nil
+    } else if let constraint = parameters.toolChoiceConstraint,
+        ToolChoiceGrammar.canConstrain(
+            constraint: constraint,
+            format: context.configuration.toolCallFormat ?? .json,
+            toolSchemas: input.toolSchemas,
+            tokenizer: context.tokenizer,
+            stopTokenIDs: buildStopTokenIds(
+                modelConfiguration: context.configuration, tokenizer: context.tokenizer))
+    {
+        parameters.draftStrategy = nil
+    }
 
     // Same ordering rule as `generate`: a selected DFlash 2 drafter
     // replaces native MTP rather than stacking with it.

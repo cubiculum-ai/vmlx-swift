@@ -351,7 +351,8 @@ internal enum PixtralVision {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            downProj(silu(gateProj(x)) * upProj(x))
+            if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) { return downProj(fused) }
+        return downProj(silu(gateProj(x)) * upProj(x))
         }
     }
 
@@ -745,9 +746,9 @@ private enum PixtralLanguage {
         ) -> MLXArray {
             var out = model(inputs, cache: cache, inputsEmbeds: inputsEmbeds)
             if config.tieWordEmbeddings {
-                out = model.embedTokens.asLinear(out)
+                out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             } else if let lmHead {
-                out = lmHead(out)
+                out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             }
             return out
         }

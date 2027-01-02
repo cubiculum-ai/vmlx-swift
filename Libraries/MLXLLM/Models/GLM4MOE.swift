@@ -158,7 +158,8 @@ class GLM4MoEGate: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
-        let hiddenStates = x.matmul(weight.T)
+        // In bf16 nearly equal scores become ties.
+        let hiddenStates = x.matmul(weight.T).asType(.float32)
         var scores: MLXArray
         if scoringFunc == "sigmoid" {
             scores = sigmoid(hiddenStates)
@@ -329,9 +330,9 @@ public class GLM4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let out = model(inputs, cache: cache)
         if let lmHead {
-            return lmHead(out)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
-        return model.embedTokens.asLinear(out)
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

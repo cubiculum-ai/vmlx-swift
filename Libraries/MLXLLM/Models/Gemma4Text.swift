@@ -397,6 +397,9 @@ class Gemma4MLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpGeGLU(x, gate: gateProj, up: upProj) {
+            return downProj(fused)
+        }
         let g = safeGeluApproximate(gateProj(x))
         let u = upProj(x)
         let product: MLXArray

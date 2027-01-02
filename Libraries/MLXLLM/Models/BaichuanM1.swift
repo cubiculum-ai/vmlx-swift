@@ -182,6 +182,7 @@ class BaichuanM1MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) { return downProj(fused) }
         return downProj(silu(gateProj(x)) * upProj(x))
     }
 }
@@ -269,7 +270,7 @@ public class BaichuanM1Model: Module, LLMModel, KVCacheDimensionProvider {
         var outputs = model(inputs, cache: cache)
 
         if let lmHead {
-            outputs = lmHead(outputs)
+            outputs = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(outputs))
         }
 
         return outputs

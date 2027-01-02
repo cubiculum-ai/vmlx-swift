@@ -198,7 +198,8 @@ private enum Language {
         }
 
         public func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) { return down(fused) }
+        return down(silu(gate(x)) * up(x))
         }
     }
 
@@ -298,9 +299,9 @@ private enum Language {
         ) -> LMOutput {
             var out = model(inputs, cache: cache, inputEmbedding: inputEmbedding)
             if let lmHead {
-                out = lmHead(out)
+                out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             } else {
-                out = model.embedTokens.asLinear(out)
+                out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
             }
             return LMOutput(logits: out)
         }

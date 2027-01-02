@@ -6,8 +6,8 @@ import Testing
 @testable import MLXLLM
 @testable import MLXLMCommon
 
-/// gpt-oss adds a learned sink to every attention layer. Quantized attention has no place for a sink, so these layers
-/// must keep their keys and values as floats, whatever cache quantization the server chooses.
+/// gpt-oss adds a learned sink to every attention layer. Metal's attention takes a sink only with floats, so these layers
+/// keep their keys and values as floats, whatever cache quantization the server chooses.
 @Suite("gpt-oss: attention sinks and quantized caches", .serialized)
 struct GPTOSSSinkCacheTests {
     private static let promptLength = 24
@@ -125,10 +125,12 @@ struct GPTOSSSinkCacheTests {
         try MLXMetalTestLock.withLock {
             let cache = try Self.model().newCache(parameters: nil)
             #expect(cacheCanSafelyTrim(cache, extraTokens: 2))
+            // MiMo V2 Flash and Inkling 2 use this one.
+            #expect(cacheCanSafelyTrim([NonQuantizableKVCacheSimple()], extraTokens: 2))
         }
     }
 
-    @Test("A quantized cache from a caller is read as floats, with the sinks applied")
+    @Test("A quantized cache from a caller gets the sinks, too")
     func quantizedCacheFromACaller() throws {
         try MLXMetalTestLock.withLock {
             let model = try Self.model()
@@ -145,7 +147,7 @@ struct GPTOSSSinkCacheTests {
         }
     }
 
-    @Test("MiMo's shared attention reads a quantized cache as floats when a layer has sinks")
+    @Test("MiMo's shared attention applies the sinks to a quantized cache")
     func sharedAttentionWithSinks() {
         MLXMetalTestLock.withLock {
             let wave = { (phase: Float, length: Int) in

@@ -93,7 +93,8 @@ final class MiniCPMMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) { return down(fused) }
+        return down(silu(gate(x)) * up(x))
     }
 }
 
@@ -194,9 +195,9 @@ public final class MiniCPMModel: Module, LLMModel, KVCacheDimensionProvider {
             out = out / denom
         }
         if let lmHead {
-            return lmHead(out)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
-        return model.embedTokens.asLinear(out)
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

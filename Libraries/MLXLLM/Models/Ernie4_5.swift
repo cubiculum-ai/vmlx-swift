@@ -148,7 +148,8 @@ class Ernie45MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) { return downProj(fused) }
+        return downProj(silu(gateProj(x)) * upProj(x))
     }
 }
 
@@ -228,9 +229,9 @@ public class Ernie45Model: Module, LLMModel, KVCacheDimensionProvider {
         let out = model(inputs, cache: cache)
 
         if let lmHead {
-            return lmHead(out)
+            return lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            return model.embedTokens.asLinear(out)
+            return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
     }
 }

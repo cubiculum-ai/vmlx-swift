@@ -117,6 +117,7 @@ class SmolLM3MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) { return down(fused) }
         let activation = silu(gate(x))
         return down(activation * up(x))
     }
@@ -213,9 +214,9 @@ public class SmolLM3Model: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         var out = model(inputs, cache: cache)
         if let lmHead {
-            out = lmHead(out)
+            out = lmHead(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         } else {
-            out = model.embedTokens.asLinear(out)
+            out = model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
         }
         return out
     }

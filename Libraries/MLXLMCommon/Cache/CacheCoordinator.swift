@@ -1428,7 +1428,10 @@ public final class CacheCoordinator: @unchecked Sendable {
             }
         }
 
-        // All tiers missed
+        // All tiers missed: count one lookup-level disk miss instead of one per ladder probe (#389).
+        if let diskCache {
+            diskCache.recordLookupMiss()
+        }
         ftrace("MISS all tiers")
         return .miss
     }
@@ -2666,6 +2669,10 @@ public final class CacheCoordinator: @unchecked Sendable {
         diskCache?.releaseResidentEntries()
         memoryBoundaryStore?.releaseAll()
         nativeMTPHeadRows.removeAll()
+        lock.withLock {
+            postPrepareAliases.removeAll()
+            postPrepareAliasCountsBySalt.removeAll()
+        }
     }
 
     /// Release volatile RAM caches that are safely lock-protected even while a generation

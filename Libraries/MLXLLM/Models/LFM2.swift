@@ -292,7 +292,8 @@ class LFM2MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(silu(w1(x)) * w3(x))
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: w1, up: w3) { return w2(fused) }
+        return w2(silu(w1(x)) * w3(x))
     }
 }
 
@@ -414,7 +415,7 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let out = model(inputs, cache: cache)
-        return model.embedTokens.asLinear(out)
+        return model.embedTokens.asLinear(PrefillLastRowLogitsScope.sliceHiddenForLogits(out))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
