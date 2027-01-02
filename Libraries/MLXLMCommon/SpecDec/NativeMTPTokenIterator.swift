@@ -1232,12 +1232,14 @@ struct NativeMTPTokenIterator: TokenIteratorProtocol {
         // Prompt priming (recursive heads only; a block drafter reads the target cache instead).
         let usesBlockDrafts = (model as? any NativeMTPBlockDraftModel)?.nativeMTPUsesBlockDrafts ?? false
         // A media prompt is primed only by a model whose media prefill folds its chunks too.
+        // The expected length lets a 16 GB Mac prime only a long prompt's tail. Chained heads need their whole history,
+        // so they get none.
         let primesMedia = (model as? any NativeMTPPromptPrimingModel)?.nativeMTPPrimesMediaPrompts ?? false
         let primer = NativeMTPPromptPrimer.enabled && model is any NativeMTPPromptPrimingModel
             && !usesBlockDrafts && (!inputForPrepare.hasMediaContent || primesMedia)
             ? NativeMTPPromptPrimer(
                 model: model, cache: mtpCache,
-                expectedPromptTokens: inputForPrepare.text.tokens.size) : nil
+                expectedPromptTokens: usesChainedDrafts ? 0 : inputForPrepare.text.tokens.size) : nil
         // A restored suffix of a media chat continues at the FULL prompt's M-RoPE positions (as
         // TokenIterator does); without this the suffix was positioned from the suffix alone.
         if let positioned = model as? any RestoredPrefixPositionModel {
